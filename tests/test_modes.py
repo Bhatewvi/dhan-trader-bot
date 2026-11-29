@@ -1,0 +1,132 @@
+import asyncio
+import importlib
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import config
+import main
+from main import ScalpingBot
+
+
+def test_env_loading_uses_environment_precedence(monkeypatch):
+    monkeypatch.setenv("TRADING_MODE", "PAPER_END")
+    monkeypatch.setenv("PAPER_END_FLATTEN_POSITIONS", "false")
+    monkeypatch.setenv("INDEX_SECURITY_ID", "ENV_ID")
+    reloaded = importlib.reload(config)
+    try:
+        assert reloaded.TRADING_MODE == "PAPER_END"
+        assert reloaded.PAPER_END_FLATTEN_POSITIONS is False
+        assert reloaded.INDEX_SECURITY_ID == "ENV_ID"
+    finally:
+        monkeypatch.delenv("TRADING_MODE", raising=False)
+        monkeypatch.delenv("PAPER_END_FLATTEN_POSITIONS", raising=False)
+        monkeypatch.delenv("INDEX_SECURITY_ID", raising=False)
+        importlib.reload(config)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("PAPER", "PAPER"),
+        ("PAPER_END", "PAPER_END"),
+        ("LIVE", "LIVE"),
+    ],
+)
+def test_mode_resolution(value, expected):
+    assert config.resolve_trading_mode(value) == expected
+
+
+def test_invalid_mode_is_rejected():
+    with pytest.raises(ValueError, match="PAPER"):
+        config.resolve_trading_mode("REPLAY")
+
+
+def test_live_mode_is_fail_closed_when_flags_are_missing(monkeypatch):
+    monkeypatch.setattr(config, "LIVE_TRADING_MODE", False)
+    monkeypatch.setattr(config, "ALLOW_LIVE_ORDERS", False)
+    monkeypatch.setattr(config, "LIVE_FEED_VALIDATED", False)
+    monkeypatch.setattr(config, "LIVE_ORDER_GUARD_VALIDATED", False)
+    monkeypatch.setattr(config, "FEED_MODE", "PAPER")
+    monkeypatch.setattr(config, "WS_SUBSCRIPTION_MODE", "FULL")
+    monkeypatch.setattr(config, "CLIENT_ID", "client")
+    monkeypatch.setattr(config, "ACCESS_TOKEN", "token")
+
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        config.validate_live_mode("LIVE")
+
+
+def test_live_bot_is_not_constructed_without_guards(monkeypatch):
+    monkeypatch.setattr(main, "TRADING_MODE", "PAPER")
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        ScalpingBot(paper_trading=False, trading_mode="LIVE")
+
+
+def test_live_order_manager_is_not_constructed_without_guards():
+    from order_manager import OrderManager
+
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        OrderManager(paper_trading=False)
+
+
+def test_paper_end_stops_entries_and_writes_summary(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "PAPER_END_FLATTEN_POSITIONS", False)
+    monkeypatch.setattr(main, "PAPER_END_FINALIZE_METRICS", True)
+    monkeypatch.setattr(main, "PAPER_END_SAVE_SUMMARY", True)
+    monkeypatch.setattr(
+        main,
+        "PAPER_END_SUMMARY_PATH",
+        str(tmp_path / "paper_end_summary.json"),
+    )
+
+    async def run():
+        bot = ScalpingBot(paper_trading=True, trading_mode="PAPER_END")
+        bot.order_manager = SimpleNamespace(
+            has_open_position=False,
+            daily_stats=SimpleNamespace(
+                total_trades=2,
+                winning_trades=1,
+                losing_trades=1,
+                total_pnl=25.0,
+            ),
+            close_all_positions=AsyncMock(),
+        )
+        await bot.enter_paper_end("TEST")
+        return bot
+
+    bot = asyncio.run(run())
+    assert bot.trading_mode == "PAPER_END"
+    assert bot.alpha_engine._entries_enabled is False
+
+    summary_path = tmp_path / "paper_end_summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["mode"] == "PAPER_END"
+    assert summary["simulated"] is True
+    assert summary["live_orders_enabled"] is False
+    assert summary["trades"]["modeled_pnl"] == 25.0
+    assert summary["live_metrics"]["ltt"] == "NOT_OBSERVED"
+
+
+def test_paper_end_closeout_calls_paper_exit_only_when_enabled(monkeypatch):
+    monkeypatch.setattr(main, "PAPER_END_FLATTEN_POSITIONS", True)
+    monkeypatch.setattr(main, "PAPER_END_FINALIZE_METRICS", False)
+    monkeypatch.setattr(main, "PAPER_END_SAVE_SUMMARY", False)
+
+    async def run():
+        bot = ScalpingBot(paper_trading=True, trading_mode="PAPER_END")
+        bot.order_manager = SimpleNamespace(
+            has_open_position=True,
+            daily_stats=SimpleNamespace(
+                total_trades=0,
+                winning_trades=0,
+                losing_trades=0,
+                total_pnl=0,
+            ),
+            close_all_positions=AsyncMock(),
+        )
+        await bot.enter_paper_end("TEST_FLATTEN")
+        bot.order_manager.close_all_positions.assert_awaited_once_with("PAPER_END")
+
+    asyncio.run(run())

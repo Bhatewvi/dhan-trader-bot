@@ -107,8 +107,7 @@ def _rsi_python(prices: np.ndarray, period: int) -> np.ndarray:
 
 def calculate_vwap(df: pd.DataFrame) -> pd.Series:
     """
-    Calculate Volume Weighted Average Price.
-    VWAP = Cumulative(TypicalPrice * Volume) / Cumulative(Volume)
+    Calculate candle-derived session VWAP in IST.
 
     Args:
         df: DataFrame with 'High', 'Low', 'Close', 'Volume' columns
@@ -116,14 +115,21 @@ def calculate_vwap(df: pd.DataFrame) -> pd.Series:
     Returns:
         Series of VWAP values
     """
-    # Typical Price = (High + Low + Close) / 3
+    session_values = df.attrs.get("session_vwap")
+    if session_values is not None:
+        return pd.Series(session_values, dtype=float).reindex(df.index)
+    if not isinstance(df.index, pd.DatetimeIndex) or df.index.tz is None:
+        raise ValueError("Session VWAP requires a timezone-aware DatetimeIndex")
+
     typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
 
-    # VWAP = Cumulative(TP * Volume) / Cumulative(Volume)
-    cum_tp_vol = (typical_price * df["Volume"]).cumsum()
-    cum_vol = df["Volume"].cumsum()
-
-    vwap = cum_tp_vol / cum_vol
+    session = df.index.tz_convert("Asia/Kolkata").date
+    if (df["Volume"].dropna() < 0).any():
+        raise ValueError("VWAP volume cannot be negative")
+    cum_tp_vol = (typical_price * df["Volume"]).groupby(session).cumsum()
+    cum_vol = df["Volume"].groupby(session).cumsum()
+    incomplete = (df["Volume"].isna() | typical_price.isna()).groupby(session).cummax()
+    vwap = (cum_tp_vol / cum_vol).mask(incomplete)
 
     return vwap
 
@@ -147,8 +153,12 @@ def calculate_vwap_from_arrays(
     cum_tp_vol = np.cumsum(typical_price * volume)
     cum_vol = np.cumsum(volume)
 
-    # Avoid division by zero
-    vwap = np.where(cum_vol > 0, cum_tp_vol / cum_vol, 0)
+    vwap = np.divide(
+        cum_tp_vol,
+        cum_vol,
+        out=np.full_like(cum_tp_vol, np.nan, dtype=float),
+        where=cum_vol > 0,
+    )
 
     return vwap
 

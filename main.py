@@ -4,12 +4,28 @@ Orchestrates all components with async event-driven architecture.
 """
 
 import asyncio
+import json
 import signal
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from candle_builder import CandleBuilder
-from config import CANDLE_TIMEFRAME_SECONDS, INDEX_SECURITY_ID, PAPER_TRADING
+from config import (
+    CANDLE_TIMEFRAME_SECONDS,
+    INDEX_SECURITY_ID,
+    PAPER_END_FINALIZE_METRICS,
+    PAPER_END_FLATTEN_POSITIONS,
+    PAPER_END_SAVE_SUMMARY,
+    PAPER_END_SUMMARY_PATH,
+    PAPER_TRADING,
+    TRADING_MODE,
+    TRADING_END_TIME,
+    TRADING_START_TIME,
+    preflight_live_auth,
+    resolve_trading_mode,
+    validate_live_mode,
+)
 from market_feed import MarketFeedHandler, MockMarketFeed
 from models import Candle, Signal, Tick
 from order_manager import OrderManager
@@ -34,14 +50,27 @@ class ScalpingBot:
     └─────────────────┘    └─────────────────┘    └─────────────────┘
     """
 
-    def __init__(self, paper_trading: bool = PAPER_TRADING):
+    def __init__(
+        self,
+        paper_trading: bool = PAPER_TRADING,
+        trading_mode: str = TRADING_MODE,
+    ):
         """
         Initialize the scalping bot.
 
         Args:
             paper_trading: If True, run in simulation mode
         """
+        self.trading_mode = resolve_trading_mode(trading_mode)
+        if self.trading_mode == "LIVE":
+            validate_live_mode("LIVE")
+            paper_trading = False
+        else:
+            paper_trading = True
         self.paper_trading = paper_trading
+        self._paper_end_active = self.trading_mode == "PAPER_END"
+        self._paper_end_finalized = False
+        self._session_started_at = datetime.now().isoformat()
         self._running = False
         self._shutdown_event = asyncio.Event()
 
@@ -67,6 +96,7 @@ class ScalpingBot:
         self.alpha_engine = AlphaEngine(
             candle_builder=self.candle_builder, on_signal=self._on_signal
         )
+        self.alpha_engine.set_entries_enabled(not self._paper_end_active)
 
         # Order manager
         self.order_manager = OrderManager(paper_trading=paper_trading)
@@ -105,18 +135,19 @@ class ScalpingBot:
                 try:
                     tick = await asyncio.wait_for(self.tick_queue.get(), timeout=1.0)
 
-                    # Process tick through candle builder
-                    await self.candle_builder.process_tick(tick)
+                    try:
+                        # Process tick through candle builder
+                        await self.candle_builder.process_tick(tick)
 
-                    # If we have an open position, check exit conditions
-                    if self.order_manager.has_open_position:
-                        position = self.order_manager.current_position
-                        if position:
-                            # For simplicity, using tick LTP as proxy for option LTP
-                            # In production, you'd subscribe to the option's feed
-                            await self.order_manager.check_exit_conditions(tick.ltp)
-
-                    self.tick_queue.task_done()
+                        # If we have an open position, check exit conditions
+                        if self.order_manager.has_open_position:
+                            position = self.order_manager.current_position
+                            if position:
+                                # For simplicity, using tick LTP as proxy for option LTP
+                                # In production, you'd subscribe to the option's feed
+                                await self.order_manager.check_exit_conditions(tick.ltp)
+                    finally:
+                        self.tick_queue.task_done()
 
                 except asyncio.TimeoutError:
                     continue
@@ -139,6 +170,10 @@ class ScalpingBot:
                     candle = await asyncio.wait_for(
                         self.candle_queue.get(), timeout=1.0
                     )
+
+                    if self._paper_end_active:
+                        self.candle_queue.task_done()
+                        continue
 
                     # Update alpha engine's position status
                     self.alpha_engine.set_position_open(
@@ -175,6 +210,10 @@ class ScalpingBot:
                     signal = signal_data["signal"]
                     spot_price = signal_data["spot_price"]
                     atm_strike = signal_data["atm_strike"]
+
+                    if self._paper_end_active or self.trading_mode == "PAPER_END":
+                        self.signal_queue.task_done()
+                        continue
 
                     # Execute the signal
                     position = await self.order_manager.execute_signal(
@@ -215,6 +254,20 @@ class ScalpingBot:
                     f"Orders: {stats.orders_placed}"
                 )
 
+                if self._paper_end_active:
+                    continue
+
+                try:
+                    end_hour, end_minute = map(int, TRADING_END_TIME.split(":", 1))
+                    now = datetime.now()
+                    if now.hour > end_hour or (
+                        now.hour == end_hour and now.minute >= end_minute
+                    ):
+                        await self.enter_paper_end("TRADING_END_TIME")
+                        continue
+                except (TypeError, ValueError):
+                    logger.error("Invalid TRADING_END_TIME; using market-close shutdown")
+
                 # Check if market is still open
                 if not is_market_hours():
                     logger.info("Market closed. Shutting down...")
@@ -226,6 +279,16 @@ class ScalpingBot:
     async def start(self) -> None:
         """Start the scalping bot."""
         logger.info("=" * 60)
+
+        if datetime.now().weekday() > 4:
+            logger.warning(
+                "Weekend detected; refusing to start market workers. "
+                "Next market session is 09:15 IST on the next weekday."
+            )
+            self._running = False
+            await self.enter_paper_end("WEEKEND_SAFE_DEFAULT")
+            self._shutdown_event.set()
+            return
         logger.info("🚀 BANK NIFTY SCALPING BOT STARTING")
         logger.info(
             f"   Mode: {'PAPER TRADING' if self.paper_trading else 'LIVE TRADING'}"
@@ -260,11 +323,89 @@ class ScalpingBot:
         finally:
             await self.shutdown()
 
+    async def enter_paper_end(self, reason: str) -> None:
+        """Stop paper entries and perform a configured paper wind-down."""
+        if self.trading_mode not in {"PAPER", "PAPER_END"}:
+            return
+        self.trading_mode = "PAPER_END"
+        self._paper_end_active = True
+        self.alpha_engine.set_entries_enabled(False)
+        logger.info(f"[PAPER_END] Entry generation disabled ({reason})")
+
+        if PAPER_END_FLATTEN_POSITIONS and self.order_manager.has_open_position:
+            await self.order_manager.close_all_positions("PAPER_END")
+
+        await self._finalize_paper_end(reason)
+
+    async def _finalize_paper_end(self, reason: str) -> None:
+        """Close active candle state and write one structured paper summary."""
+        if self._paper_end_finalized:
+            return
+        self._paper_end_finalized = True
+
+        active_candle = self.candle_builder.get_current_candle()
+        completed_candles = self.candle_builder.candle_count
+        if active_candle is not None:
+            logger.info(
+                "[PAPER_END] Active candle is being flushed without fabricated ticks"
+            )
+        self.candle_builder.flush_active_candle()
+
+        if not PAPER_END_FINALIZE_METRICS:
+            return
+
+        stats = self.order_manager.daily_stats
+        summary = {
+            "mode": "PAPER_END",
+            "reason": reason,
+            "session_window": {
+                "start": TRADING_START_TIME,
+                "end": TRADING_END_TIME,
+                "started_at": self._session_started_at,
+                "ended_at": datetime.now().isoformat(),
+            },
+            "simulated": True,
+            "completed_candles": completed_candles,
+            "active_candle_discarded": active_candle is not None,
+            "signals": self.alpha_engine.stats,
+            "trades": {
+                "total": stats.total_trades,
+                "winning": stats.winning_trades,
+                "losing": stats.losing_trades,
+                "modeled_pnl": stats.total_pnl,
+                "fees": "NOT_OBSERVED",
+                "slippage": "NOT_OBSERVED",
+            },
+            "live_metrics": {
+                "ltt": "NOT_OBSERVED",
+                "volume_semantics": "UNVERIFIED",
+                "scrip_master": "UNVERIFIED",
+                "live_websocket": "NOT_OBSERVED",
+                "live_reconnect": "NOT_OBSERVED",
+                "live_queue_overflow": "NOT_OBSERVED",
+            },
+            "live_orders_enabled": False,
+        }
+
+        if PAPER_END_SAVE_SUMMARY:
+            output = Path(PAPER_END_SUMMARY_PATH)
+            if not output.is_absolute():
+                output = Path(__file__).resolve().parent / output
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(
+                json.dumps(summary, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            logger.info(f"[PAPER_END] Summary saved to {output}")
+
     async def shutdown(self) -> None:
         """Gracefully shutdown the bot."""
         logger.info("🛑 Initiating shutdown...")
 
         self._running = False
+
+        if self._paper_end_active:
+            await self._finalize_paper_end("SHUTDOWN")
 
         # Close any open positions
         if self.order_manager.has_open_position:
@@ -345,9 +486,19 @@ async def main():
 
     parser = argparse.ArgumentParser(description="Bank Nifty Scalping Bot")
     parser.add_argument(
+        "--paper",
+        action="store_true",
+        help="Run the existing paper-trading flow",
+    )
+    parser.add_argument(
+        "--paper-end",
+        action="store_true",
+        help="Run PAPER_END wind-down and summary mode",
+    )
+    parser.add_argument(
         "--live",
         action="store_true",
-        help="Run in live trading mode (default: paper trading)",
+        help="Request live mode (still requires all fail-closed environment guards)",
     )
     parser.add_argument(
         "--test-connection", action="store_true", help="Test API connection and exit"
@@ -360,16 +511,33 @@ async def main():
         success = await test_connection()
         sys.exit(0 if success else 1)
 
-    # Determine trading mode
-    paper_trading = not args.live
+    if args.live:
+        requested_mode = "LIVE"
+    elif args.paper_end:
+        requested_mode = "PAPER_END"
+    elif args.paper:
+        requested_mode = "PAPER"
+    else:
+        requested_mode = resolve_trading_mode()
 
-    if not paper_trading:
+    paper_trading = requested_mode != "LIVE"
+
+    if requested_mode == "LIVE":
+        validate_live_mode("LIVE")
+        try:
+            preflight_live_auth()
+        except RuntimeError as error:
+            logger.error(str(error))
+            raise
         logger.warning("⚠️  LIVE TRADING MODE - Real money at risk!")
         logger.warning("Press Ctrl+C within 5 seconds to cancel...")
         await asyncio.sleep(5)
 
     # Create and start bot
-    bot = ScalpingBot(paper_trading=paper_trading)
+    bot = ScalpingBot(
+        paper_trading=paper_trading,
+        trading_mode=requested_mode,
+    )
 
     # Setup signal handlers
     setup_signal_handlers(bot)

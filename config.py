@@ -5,6 +5,45 @@ Store sensitive credentials and strategy parameters here.
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+ENV_FILE = PROJECT_ROOT / ".env"
+if load_dotenv is not None:
+    load_dotenv(dotenv_path=ENV_FILE, override=False)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 # typing imports removed - not needed
 
@@ -60,44 +99,121 @@ def get_dhan_context():
 # =============================================================================
 # TRADING MODE
 # =============================================================================
-PAPER_TRADING = True  # Set to False for live trading
+TRADING_MODE = (
+    os.getenv("TRADING_MODE")
+    or os.getenv("EXECUTION_MODE")
+    or ("PAPER_END" if _env_bool("PAPER_END_MODE", False) else "PAPER")
+).strip().upper()
+if TRADING_MODE not in {"PAPER", "PAPER_END", "LIVE"}:
+    raise ValueError(
+        f"TRADING_MODE must be PAPER, PAPER_END, or LIVE; received {TRADING_MODE!r}"
+    )
+
+LIVE_TRADING_MODE = _env_bool("LIVE_TRADING_MODE", False)
+ALLOW_LIVE_ORDERS = _env_bool("ALLOW_LIVE_ORDERS", False)
+LIVE_FEED_VALIDATED = _env_bool("LIVE_FEED_VALIDATED", False)
+LIVE_ORDER_GUARD_VALIDATED = _env_bool("LIVE_ORDER_GUARD_VALIDATED", False)
+PAPER_TRADING = TRADING_MODE != "LIVE"
+
+
+def resolve_trading_mode(cli_override: str | None = None) -> str:
+    """Resolve mode without allowing a CLI override to bypass live safety gates."""
+    mode = (cli_override or TRADING_MODE).strip().upper()
+    if mode not in {"PAPER", "PAPER_END", "LIVE"}:
+        raise ValueError("Mode must be PAPER, PAPER_END, or LIVE")
+    return mode
+
+
+def validate_live_mode(mode: str = TRADING_MODE) -> None:
+    """Fail closed before a LIVE bot or order manager can be constructed."""
+    if mode != "LIVE":
+        return
+    missing = []
+    if not LIVE_TRADING_MODE:
+        missing.append("LIVE_TRADING_MODE=true")
+    if not ALLOW_LIVE_ORDERS:
+        missing.append("ALLOW_LIVE_ORDERS=true")
+    if not LIVE_FEED_VALIDATED:
+        missing.append("LIVE_FEED_VALIDATED=true")
+    if not LIVE_ORDER_GUARD_VALIDATED:
+        missing.append("LIVE_ORDER_GUARD_VALIDATED=true")
+    if FEED_MODE.strip().upper() != "LIVE":
+        missing.append("FEED_MODE=LIVE")
+    if WS_SUBSCRIPTION_MODE.strip().upper() not in {"LIVE", "FULL"}:
+        missing.append("WS_SUBSCRIPTION_MODE=LIVE")
+
+    client_id = CLIENT_ID.strip()
+    access_token = ACCESS_TOKEN.strip()
+    if (
+        not client_id
+        or client_id == "YOUR_CLIENT_ID"
+        or not access_token
+        or access_token == "YOUR_ACCESS_TOKEN"
+    ):
+        missing.append("valid DHAN_CLIENT_ID and DHAN_ACCESS_TOKEN")
+
+    if missing:
+        raise RuntimeError(
+            "LIVE mode blocked by fail-closed guards. Missing: "
+            + ", ".join(missing)
+        )
+
+
+def preflight_live_auth() -> None:
+    """Run network auth lifecycle preflight only for an already guarded LIVE mode."""
+    validate_live_mode("LIVE")
+    from auth import AuthError, ensure_access_token
+
+    try:
+        ensure_access_token(allow_fresh_totp=False)
+    except AuthError as error:
+        raise RuntimeError("LIVE auth preflight failed; live mode remains disabled") from error
 
 # =============================================================================
 # INDEX CONFIGURATION
 # =============================================================================
-INDEX_SYMBOL = "NIFTY BANK"
-INDEX_SECURITY_ID = "25"  # Bank Nifty security ID (verify from Dhan Scrip Master)
-INDEX_EXCHANGE_SEGMENT = "IDX_I"  # Index segment for option chain
+INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "NIFTY BANK")
+INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "25")  # UNVERIFIED unless confirmed from Scrip Master
+INDEX_EXCHANGE_SEGMENT = os.getenv("INDEX_EXCHANGE_SEGMENT", "IDX_I")
+FEED_MODE = os.getenv("FEED_MODE", "PAPER").strip().upper()
+WS_SUBSCRIPTION_MODE = os.getenv("WS_SUBSCRIPTION_MODE", "FULL").strip().upper()
+DHAN_TOKEN_REFRESH_LEAD_SECONDS = _env_int(
+    "DHAN_TOKEN_REFRESH_LEAD_SECONDS", 1800
+)
+DHAN_TOKEN_REFRESH_MAX_ATTEMPTS = _env_int(
+    "DHAN_TOKEN_REFRESH_MAX_ATTEMPTS", 4
+)
+DHAN_PERSIST_TOKEN_TO_ENV = _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False)
 
 # =============================================================================
 # POSITION SIZING
 # =============================================================================
-LOT_SIZE = 15  # Bank Nifty lot size
-NUM_LOTS = 2  # Number of lots to trade
+LOT_SIZE = _env_int("LOT_SIZE", 15)  # Bank Nifty lot size
+NUM_LOTS = _env_int("NUM_LOTS", 2)  # Number of lots to trade
 QUANTITY = LOT_SIZE * NUM_LOTS  # Total quantity per trade
 
 # =============================================================================
 # TIMEFRAME SETTINGS
 # =============================================================================
-CANDLE_TIMEFRAME_SECONDS = 60  # 1-minute candles
-MIN_CANDLES_FOR_INDICATORS = 15  # Minimum candles needed before trading
+CANDLE_TIMEFRAME_SECONDS = _env_int("CANDLE_TIMEFRAME_SECONDS", 60)
+MIN_CANDLES_FOR_INDICATORS = _env_int("MIN_CANDLES_FOR_INDICATORS", 15)
 
 # =============================================================================
 # INDICATOR PARAMETERS
 # =============================================================================
-EMA_PERIOD = 9
-RSI_PERIOD = 14
-RSI_OVERBOUGHT = 60  # Long signal threshold
-RSI_OVERSOLD = 40  # Short signal threshold
+EMA_PERIOD = _env_int("EMA_PERIOD", 9)
+RSI_PERIOD = _env_int("RSI_PERIOD", 14)
+RSI_OVERBOUGHT = _env_float("RSI_OVERBOUGHT", 60)  # Long signal threshold
+RSI_OVERSOLD = _env_float("RSI_OVERSOLD", 40)  # Short signal threshold
 
 # =============================================================================
 # RISK MANAGEMENT
 # =============================================================================
-STOP_LOSS_POINTS = 20.0  # Stop loss in points
-TARGET_POINTS = 40.0  # Target profit in points
-SLIPPAGE_BUFFER = 5.0  # Points above LTP for marketable limit orders
-MAX_DAILY_LOSS = 5000.0  # Maximum loss per day (INR)
-MAX_POSITIONS = 1  # Maximum concurrent positions
+STOP_LOSS_POINTS = _env_float("STOP_LOSS_POINTS", 20.0)
+TARGET_POINTS = _env_float("TARGET_POINTS", 40.0)
+SLIPPAGE_BUFFER = _env_float("SLIPPAGE_BUFFER", 5.0)
+MAX_DAILY_LOSS = _env_float("MAX_DAILY_LOSS", 5000.0)
+MAX_POSITIONS = _env_int("MAX_POSITIONS", 1)
 
 # =============================================================================
 # RATE LIMITING
@@ -114,6 +230,20 @@ MARKET_OPEN_HOUR = 9
 MARKET_OPEN_MINUTE = 15
 MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MINUTE = 30
+
+TRADING_START_TIME = os.getenv("TRADING_START_TIME", "09:15")
+TRADING_END_TIME = os.getenv("TRADING_END_TIME", "15:30")
+PAPER_END_FLATTEN_POSITIONS = _env_bool("PAPER_END_FLATTEN_POSITIONS", True)
+PAPER_END_FINALIZE_METRICS = _env_bool("PAPER_END_FINALIZE_METRICS", True)
+PAPER_END_SAVE_SUMMARY = _env_bool("PAPER_END_SAVE_SUMMARY", True)
+PAPER_END_SUMMARY_PATH = os.getenv(
+    "PAPER_END_SUMMARY_PATH", "artifacts/paper_end_summary.json"
+)
+
+NO_TRADE_MIDDAY_START = os.getenv("NO_TRADE_MIDDAY_START", "")
+NO_TRADE_MIDDAY_END = os.getenv("NO_TRADE_MIDDAY_END", "")
+TRAILING_STOP_ENABLED = _env_bool("TRAILING_STOP_ENABLED", True)
+MAX_POSITION_HOLD_MINUTES = _env_int("MAX_POSITION_HOLD_MINUTES", 30)
 
 # Skip first N minutes after market open (high volatility)
 SKIP_MINUTES_AFTER_OPEN = 5
@@ -145,17 +275,13 @@ class TradingConfig:
     stop_loss_points: float = STOP_LOSS_POINTS
     target_points: float = TARGET_POINTS
     slippage_buffer: float = SLIPPAGE_BUFFER
+    trading_mode: str = TRADING_MODE
+    live_trading_mode: bool = LIVE_TRADING_MODE
+    allow_live_orders: bool = ALLOW_LIVE_ORDERS
 
     def validate(self) -> bool:
         """Validate configuration before trading."""
-        if self.client_id == "YOUR_CLIENT_ID":
-            raise ValueError(
-                "Please set DHAN_CLIENT_ID environment variable or update config.py"
-            )
-        if self.access_token == "YOUR_ACCESS_TOKEN":
-            raise ValueError(
-                "Please set DHAN_ACCESS_TOKEN environment variable or update config.py"
-            )
+        validate_live_mode(self.trading_mode)
         return True
 
 

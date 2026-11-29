@@ -51,6 +51,7 @@ class AlphaEngine:
         self._last_signal: Signal = Signal.HOLD
         self._last_signal_time: Optional[datetime] = None
         self._position_open = False
+        self._entries_enabled = True
         self._current_strike: Optional[int] = None
 
         # Statistics
@@ -63,6 +64,10 @@ class AlphaEngine:
         self._position_open = is_open
         if not is_open:
             self._current_strike = None
+
+    def set_entries_enabled(self, enabled: bool) -> None:
+        """Enable or disable new entry signals without changing indicator math."""
+        self._entries_enabled = bool(enabled)
 
     def _should_skip_trading(self) -> bool:
         """Check if we should skip trading (e.g., first N minutes after open)."""
@@ -94,6 +99,14 @@ class AlphaEngine:
         Returns:
             Generated signal or None
         """
+        if not self._entries_enabled:
+            logger.debug("Entry generation disabled; holding")
+            return Signal.HOLD
+
+        if candle.gap_after:
+            logger.warning("Skipping a candle completed after a feed gap")
+            return None
+
         # Skip if position already open
         if self._position_open:
             logger.debug("Position open, skipping signal generation")
@@ -112,6 +125,10 @@ class AlphaEngine:
 
         # Get candle dataframe
         df = self.candle_builder.get_candles_df()
+        if candle.timestamp not in df.index:
+            logger.error("Completed candle is no longer available for evaluation")
+            return None
+        df = df.loc[:candle.timestamp]
 
         # Calculate indicators
         indicators = get_latest_indicators(df)

@@ -48,6 +48,7 @@ class Tick:
     oi: Optional[int] = None
     bid: Optional[float] = None
     ask: Optional[float] = None
+    volume_kind: str = "unverified"
 
 
 @dataclass
@@ -60,6 +61,10 @@ class Candle:
     low: float
     close: float
     volume: int = 0
+    volume_complete: bool = True
+    session_vwap: Optional[float] = None
+    gap_before: bool = False
+    gap_after: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -68,7 +73,7 @@ class Candle:
             "High": self.high,
             "Low": self.low,
             "Close": self.close,
-            "Volume": self.volume,
+            "Volume": self.volume if self.volume_complete else None,
         }
 
 

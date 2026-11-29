@@ -4,9 +4,11 @@ Manages WebSocket connection to Dhan for real-time market data.
 """
 
 import asyncio
+import math
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Callable, Optional
+from zoneinfo import ZoneInfo
 
 from dhanhq import MarketFeed
 
@@ -28,7 +30,13 @@ class MarketFeedHandler:
     Produces tick data into an async queue for processing.
     """
 
-    def __init__(self, tick_queue: asyncio.Queue, config: Optional[FeedConfig] = None):
+    def __init__(
+        self,
+        tick_queue: asyncio.Queue,
+        config: Optional[FeedConfig] = None,
+        *,
+        clock_fn: Optional[Callable[[], datetime]] = None,
+    ):
         """
         Initialize the market feed handler.
 
@@ -37,6 +45,7 @@ class MarketFeedHandler:
             config: Feed configuration (uses defaults if not provided)
         """
         self.config = config or FeedConfig()
+        self._clock_fn = clock_fn or (lambda: datetime.now(timezone.utc))
         self.tick_queue = tick_queue
         self.feed: Optional[MarketFeed] = None
         self._dhan_context = None
@@ -83,28 +92,75 @@ class MarketFeedHandler:
         Args:
             message: Raw message from WebSocket
         """
+        if not isinstance(message, dict) or not message:
+            logger.warning("Rejected empty or malformed market feed message")
+            return
+        if "LTP" not in message or "LTT" not in message:
+            logger.warning("Rejected market message without LTP or LTT")
+            return
+        security_id = str(message.get("security_id", ""))
+        segment = message.get("exchange_segment")
+        if not any(
+            str(instrument[1]) == security_id and instrument[0] == segment
+            for instrument in self.instruments
+        ):
+            logger.warning("Rejected market message outside the subscription")
+            return
         try:
-            # Parse the message based on Dhan's format
-            if not message:
-                return
-
-            # Extract tick data
-            # Note: Actual field names depend on Dhan's WebSocket response format
-            tick = Tick(
-                security_id=str(message.get("security_id", "")),
-                ltp=float(message.get("LTP", message.get("ltp", 0))),
-                timestamp=datetime.now(),
-                volume=message.get("volume"),
-                oi=message.get("oi"),
-                bid=message.get("bid"),
-                ask=message.get("ask"),
-            )
-
-            # Put tick into queue for processing
-            await self.tick_queue.put(tick)
-
-        except Exception as e:
-            logger.error(f"Error processing message: {e}")
+            if isinstance(message["LTP"], bool):
+                raise ValueError("invalid price")
+            price = float(message["LTP"])
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError("invalid price")
+            raw_time = message["LTT"]
+            if isinstance(raw_time, bool):
+                raise ValueError("invalid timestamp")
+            if isinstance(raw_time, (int, float)):
+                epoch = float(raw_time)
+                if not math.isfinite(epoch):
+                    raise ValueError("invalid timestamp")
+                if abs(epoch) >= 100_000_000_000:
+                    epoch /= 1000
+                timestamp = datetime.fromtimestamp(epoch, timezone.utc)
+            elif isinstance(raw_time, str):
+                if raw_time.isdigit():
+                    epoch = int(raw_time)
+                    if epoch >= 100_000_000_000:
+                        epoch /= 1000
+                    timestamp = datetime.fromtimestamp(epoch, timezone.utc)
+                else:
+                    timestamp = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+            elif isinstance(raw_time, datetime):
+                timestamp = raw_time
+            else:
+                raise ValueError("unsupported timestamp")
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError("timestamp has no timezone")
+            now = self._clock_fn()
+            if now.tzinfo is None or now.utcoffset() is None:
+                raise ValueError("clock has no timezone")
+            age = (now - timestamp).total_seconds()
+            if age < 0 or age > 3:
+                raise ValueError("timestamp is future-dated or stale")
+            volume = message.get("volume")
+            if volume is not None and (
+                isinstance(volume, bool)
+                or not isinstance(volume, int)
+                or volume < 0
+            ):
+                raise ValueError("invalid volume")
+        except (TypeError, ValueError, OverflowError, OSError):
+            logger.warning("Rejected invalid, stale or incomplete market message")
+            return
+        tick = Tick(
+            security_id=security_id,
+            ltp=price,
+            timestamp=timestamp.astimezone(ZoneInfo("Asia/Kolkata")),
+            volume=volume,
+            volume_kind="unverified",
+            oi=message.get("OI"),
+        )
+        await self.tick_queue.put(tick)
 
     @async_retry(max_retries=5, delay=2.0, backoff=2.0)
     async def connect(self) -> None:
@@ -278,8 +334,9 @@ class MockMarketFeed(MarketFeedHandler):
                 tick = Tick(
                     security_id=INDEX_SECURITY_ID,
                     ltp=self._price,
-                    timestamp=datetime.now(),
+                    timestamp=datetime.now(ZoneInfo("Asia/Kolkata")),
                     volume=random.randint(100, 1000),
+                    volume_kind="incremental",
                 )
 
                 await self.tick_queue.put(tick)

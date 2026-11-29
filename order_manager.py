@@ -23,6 +23,7 @@ from config import (
     SLIPPAGE_BUFFER,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
+    validate_live_mode,
 )
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
 from utils import SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger
@@ -49,6 +50,7 @@ class OrderManager:
 
         # Initialize Dhan client
         if not paper_trading:
+            validate_live_mode("LIVE")
             dhan_context = get_dhan_context()
             self.dhan = dhanhq(dhan_context)
             logger.info("[OK] Connected to Dhan API (LIVE MODE)")

@@ -3,8 +3,10 @@ Tests for technical indicators module.
 """
 
 import numpy as np
+import pandas as pd
+import pytest
 
-from indicators import calculate_atr, calculate_ema, calculate_rsi
+from indicators import calculate_atr, calculate_ema, calculate_rsi, calculate_vwap, get_latest_indicators
 
 
 class TestEMA:
@@ -102,3 +104,23 @@ class TestATR:
         valid_atr = atr[~np.isnan(atr)]
         if len(valid_atr) > 0:
             assert valid_atr[-1] > 10  # High volatility
+
+
+def test_session_vwap_resets_and_missing_volume_remains_unavailable():
+    index = pd.to_datetime(
+        ["2026-11-26 09:15", "2026-11-26 09:16",
+         "2026-11-27 09:15", "2026-11-27 09:16",
+         "2026-11-27 09:17"]
+    ).tz_localize("Asia/Kolkata")
+    frame = pd.DataFrame(
+        {"High": [100, 110, 200, 210, 220],
+         "Low": [100, 110, 200, 210, 220],
+         "Close": [100, 110, 200, 210, 220],
+         "Volume": [1, 1, 1, np.nan, 1]},
+        index=index,
+    )
+    values = calculate_vwap(frame)
+    assert values.iloc[1] == pytest.approx(105)
+    assert values.iloc[2] == pytest.approx(200)
+    assert values.iloc[3:].isna().all()
+    assert get_latest_indicators(frame) is None

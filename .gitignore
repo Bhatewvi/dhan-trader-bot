@@ -40,6 +40,9 @@ logs/
 .env
 .env.local
 
+# Paper reports and generated artifacts
+artifacts/
+
 # OAuth tokens (sensitive)
 .dhan_token.json
 

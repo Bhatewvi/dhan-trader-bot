@@ -20,8 +20,21 @@ import json
 import os
 import sys
 import webbrowser
+import base64
+import hmac
+import hashlib
+import random
+import struct
+import tempfile
+import threading
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
+from typing import Callable, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 try:
     from dhanhq import DhanContext, DhanLogin
@@ -31,6 +44,51 @@ except ImportError:
 
 # Token file location (in project root)
 TOKEN_FILE = Path(__file__).parent / ".dhan_token.json"
+_TOKEN_LOCK = threading.RLock()
+RENEW_URL = "/v2/RenewToken"
+PROFILE_URL = "/v2/profile"
+GENERATE_TOKEN_URL = "/app/generateAccessToken"
+
+
+class TokenState(str, Enum):
+    MISSING = "MISSING"
+    EXPIRED = "EXPIRED"
+    EXPIRING_SOON = "EXPIRING_SOON"
+    ACTIVE_VALID = "ACTIVE_VALID"
+    UNPARSEABLE_EXP = "UNPARSEABLE_EXP"
+
+
+class AuthError(RuntimeError):
+    pass
+
+
+class ExpiredTokenError(AuthError):
+    pass
+
+
+class TransientAuthError(AuthError):
+    pass
+
+
+class NonRetryableAuthError(AuthError):
+    pass
+
+
+def redact_sensitive(value: object) -> str:
+    """Remove known credential names and values from text."""
+    text = str(value)
+    if not text:
+        return text
+    secrets = (
+        os.getenv("DHAN_ACCESS_TOKEN"),
+        os.getenv("DHAN_PIN"),
+        os.getenv("DHAN_TOTP_CODE"),
+        os.getenv("DHAN_TOTP_SECRET"),
+    )
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 @dataclass
@@ -40,6 +98,7 @@ class DhanCredentials:
     client_id: str
     access_token: str
     app_id: str = ""
+    expiry: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON storage."""
@@ -47,6 +106,7 @@ class DhanCredentials:
             "client_id": self.client_id,
             "access_token": self.access_token,
             "app_id": self.app_id,
+            "expiry": self.expiry,
         }
 
     @classmethod
@@ -56,14 +116,70 @@ class DhanCredentials:
             client_id=data["client_id"],
             access_token=data["access_token"],
             app_id=data.get("app_id", ""),
+            expiry=data.get("expiry"),
         )
 
 
 def save_credentials(credentials: DhanCredentials) -> None:
-    """Save credentials to token file."""
-    with open(TOKEN_FILE, "w") as f:
-        json.dump(credentials.to_dict(), f, indent=2)
-    print(f"\n[OK] Token saved to {TOKEN_FILE}")
+    """Atomically save credentials without printing secret material."""
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(TOKEN_FILE.parent),
+        prefix=f".{TOKEN_FILE.name}.",
+        suffix=".tmp",
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(credentials.to_dict(), handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, TOKEN_FILE)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+        raise
+    os.environ["DHAN_CLIENT_ID"] = credentials.client_id
+    os.environ["DHAN_ACCESS_TOKEN"] = credentials.access_token
+
+
+def update_env_token(access_token: str) -> None:
+    """Optionally atomically update DHAN_ACCESS_TOKEN in the project .env."""
+    if not _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False):
+        return
+    env_file = TOKEN_FILE.parent / ".env"
+    lines = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
+    replaced = False
+    output = []
+    for line in lines:
+        if line.strip().startswith("DHAN_ACCESS_TOKEN="):
+            output.append("DHAN_ACCESS_TOKEN=" + access_token)
+            replaced = True
+        else:
+            output.append(line)
+    if not replaced:
+        output.append("DHAN_ACCESS_TOKEN=" + access_token)
+
+    fd, temp_name = tempfile.mkstemp(
+        dir=str(env_file.parent),
+        prefix=".env.",
+        suffix=".tmp",
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(output).rstrip() + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, env_file)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_credentials() -> DhanCredentials | None:
@@ -76,6 +192,366 @@ def load_credentials() -> DhanCredentials | None:
         return DhanCredentials.from_dict(data)
     except (json.JSONDecodeError, KeyError):
         return None
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _decode_jwt_expiry(token: str) -> Optional[datetime]:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        payload = parts[1]
+        payload += "=" * (-len(payload) % 4)
+        decoded = base64.urlsafe_b64decode(payload.encode("ascii"))
+        claims = json.loads(decoded.decode("utf-8"))
+        exp = claims.get("exp")
+        if exp is None:
+            return None
+        return datetime.fromtimestamp(float(exp), tz=timezone.utc)
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _parse_expiry(value: object) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        epoch = float(value)
+        if epoch >= 100_000_000_000:
+            epoch /= 1000
+        try:
+            return datetime.fromtimestamp(epoch, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return _parse_expiry(int(text))
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def inspect_token_state(
+    credentials: Optional[DhanCredentials] = None,
+    now: Optional[datetime] = None,
+    lead_seconds: Optional[int] = None,
+) -> tuple[TokenState, Optional[datetime], int]:
+    """Inspect local token expiry without exposing token material."""
+    credentials = credentials or load_credentials()
+    token = os.getenv("DHAN_ACCESS_TOKEN", "")
+    if not token and credentials:
+        token = credentials.access_token
+    if not token or token == "YOUR_ACCESS_TOKEN":
+        return TokenState.MISSING, None, 0
+
+    expiry = _parse_expiry(credentials.expiry if credentials else None)
+    if expiry is None:
+        expiry = _decode_jwt_expiry(token)
+    if expiry is None:
+        return TokenState.UNPARSEABLE_EXP, None, 0
+
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    remaining = int((expiry - now).total_seconds())
+    if remaining <= 0:
+        return TokenState.EXPIRED, expiry, remaining
+
+    try:
+        lead = lead_seconds if lead_seconds is not None else int(
+            os.getenv("DHAN_TOKEN_REFRESH_LEAD_SECONDS", "1800")
+        )
+    except ValueError:
+        lead = 1800
+    if remaining <= lead:
+        return TokenState.EXPIRING_SOON, expiry, remaining
+    return TokenState.ACTIVE_VALID, expiry, remaining
+
+
+def _http_json(
+    method: str,
+    url: str,
+    headers: Optional[dict[str, str]] = None,
+    payload: Optional[dict] = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict]:
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    request_headers = {"Accept": "application/json"}
+    if payload is not None:
+        request_headers["Content-Type"] = "application/json"
+    if headers:
+        request_headers.update(headers)
+    request = Request(url, data=data, headers=request_headers, method=method)
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", response.getcode())
+            raw = response.read()
+    except HTTPError as error:
+        status = error.code
+        raw = b"{}"
+    except (URLError, TimeoutError, OSError) as error:
+        raise TransientAuthError("Dhan authentication network request failed") from error
+
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    return status, parsed if isinstance(parsed, dict) else {"data": parsed}
+
+
+def _extract_token_response(parsed: dict) -> tuple[str, Optional[str]]:
+    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+    token = (
+        data.get("accessToken")
+        or data.get("access_token")
+        or parsed.get("accessToken")
+        or parsed.get("access_token")
+    )
+    expiry = (
+        data.get("expiryTime")
+        or data.get("expiry_time")
+        or data.get("exp")
+        or parsed.get("expiryTime")
+        or parsed.get("expiry_time")
+        or parsed.get("exp")
+    )
+    if not token:
+        raise NonRetryableAuthError("Dhan did not return an access token")
+    return str(token), str(expiry) if expiry is not None else None
+
+
+def _response_mentions_expired(parsed: dict) -> bool:
+    if not parsed:
+        return False
+    combined = json.dumps(parsed, ensure_ascii=True).lower()
+    return any(
+        phrase in combined
+        for phrase in (
+            "expired",
+            "invalid access token",
+            "invalid token",
+            "token is not active",
+        )
+    )
+
+
+def _totp_code(secret: str) -> str:
+    padded = secret.strip().replace(" ", "").upper()
+    padded += "=" * (-len(padded) % 8)
+    try:
+        key = base64.b32decode(padded)
+    except (base64.binascii.Error, ValueError) as error:
+        raise NonRetryableAuthError("DHAN_TOTP_SECRET is not valid Base32") from error
+    counter = int(time.time()) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+def verify_profile(client_id: str, access_token: str) -> dict:
+    base_url = os.getenv("DHAN_BASE_URL", "https://api.dhan.co").rstrip("/")
+    status, parsed = _http_json(
+        "GET",
+        base_url + PROFILE_URL,
+        headers={
+            "access-token": access_token,
+            "dhanClientId": client_id,
+        },
+    )
+    if status >= 400:
+        if status in {401, 403}:
+            raise ExpiredTokenError(
+                "Dhan rejected the token during profile verification; re-authenticate"
+            )
+        if status == 429 or status >= 500:
+            raise TransientAuthError("Dhan profile verification is temporarily unavailable")
+        raise NonRetryableAuthError("Dhan profile verification failed")
+    return parsed
+
+
+def generate_fresh_token(
+    client_id: Optional[str] = None,
+    pin: Optional[str] = None,
+    totp_code: Optional[str] = None,
+) -> DhanCredentials:
+    """Generate a fresh access token via TOTP and verify it with profile."""
+    client_id = (client_id or os.getenv("DHAN_CLIENT_ID", "")).strip()
+    pin = (pin or os.getenv("DHAN_PIN", "")).strip()
+    code = (totp_code or os.getenv("DHAN_TOTP_CODE", "")).strip()
+    secret = os.getenv("DHAN_TOTP_SECRET", "").strip()
+
+    if not client_id or not pin:
+        raise NonRetryableAuthError(
+            "DHAN_CLIENT_ID and DHAN_PIN are required for TOTP refresh"
+        )
+    if not code and secret:
+        code = _totp_code(secret)
+    if not code or len(code) != 6 or not code.isdigit():
+        raise NonRetryableAuthError(
+            "A 6-digit DHAN_TOTP_CODE is required for TOTP refresh"
+        )
+
+    auth_url = os.getenv("DHAN_AUTH_BASE_URL", "https://auth.dhan.co").rstrip("/")
+    status, parsed = _http_json(
+        "POST",
+        auth_url + GENERATE_TOKEN_URL,
+        payload={
+            "dhanClientId": client_id,
+            "pin": pin,
+            "totp": code,
+        },
+    )
+    if status >= 400:
+        if status in {401, 403}:
+            raise NonRetryableAuthError(
+                "Dhan rejected PIN/TOTP credentials; re-authenticate"
+            )
+        if status == 429 or status >= 500:
+            raise TransientAuthError("Dhan token generation is temporarily unavailable")
+        raise NonRetryableAuthError("Dhan rejected TOTP token generation")
+
+    access_token, expiry = _extract_token_response(parsed)
+    verify_profile(client_id, access_token)
+    credentials = DhanCredentials(
+        client_id=client_id,
+        access_token=access_token,
+        expiry=expiry,
+    )
+    save_credentials(credentials)
+    update_env_token(access_token)
+    return credentials
+
+
+def renew_active_token(
+    credentials: Optional[DhanCredentials] = None,
+    now: Optional[datetime] = None,
+    opener: Optional[Callable] = None,
+) -> DhanCredentials:
+    """Renew an active token with bounded transient retries."""
+    del opener  # Reserved for dependency injection; urllib is the current transport.
+    credentials = credentials or load_credentials()
+    if not credentials:
+        raise AuthError("No saved Dhan credentials are available")
+
+    state, _expiry, _remaining = inspect_token_state(credentials, now=now)
+    if state == TokenState.MISSING:
+        raise AuthError("Dhan access token is missing")
+    if state == TokenState.EXPIRED:
+        raise ExpiredTokenError(
+            "Dhan access token is expired; RenewToken cannot renew it"
+        )
+
+    base_url = os.getenv("DHAN_BASE_URL", "https://api.dhan.co").rstrip("/")
+    try:
+        max_attempts = int(
+            os.getenv("DHAN_TOKEN_REFRESH_MAX_ATTEMPTS", "4")
+        )
+    except ValueError:
+        max_attempts = 4
+    max_attempts = max(1, min(max_attempts, 10))
+
+    for attempt in range(max_attempts):
+        status, parsed = _http_json(
+            "GET",
+            base_url + RENEW_URL,
+            headers={
+                "access-token": credentials.access_token,
+                "dhanClientId": credentials.client_id,
+            },
+        )
+        if status == 401 or status == 403:
+            raise ExpiredTokenError(
+                "Dhan rejected the active token; re-authenticate with TOTP or Web login"
+            )
+        if status == 400 and _response_mentions_expired(parsed):
+            raise ExpiredTokenError(
+                "Dhan rejected the active token as expired or invalid"
+            )
+        if status == 429 or status >= 500:
+            if attempt + 1 >= max_attempts:
+                raise TransientAuthError(
+                    "Dhan token renewal remained unavailable after bounded retries"
+                )
+            base_delay = min(0.25 * (2**attempt), 8.0)
+            jitter = random.uniform(0.0, 0.25)
+            time.sleep(base_delay + jitter)
+            continue
+        if status >= 400:
+            raise NonRetryableAuthError(
+                "Dhan rejected token renewal as a non-retryable request"
+            )
+
+        access_token, expiry = _extract_token_response(parsed)
+        verify_profile(credentials.client_id, access_token)
+        response_data = parsed.get("data")
+        if not isinstance(response_data, dict):
+            response_data = {}
+        renewed = DhanCredentials(
+            client_id=(
+                parsed.get("dhanClientId")
+                or response_data.get("dhanClientId")
+                or credentials.client_id
+            ),
+            access_token=access_token,
+            expiry=expiry,
+        )
+        save_credentials(renewed)
+        update_env_token(access_token)
+        return renewed
+
+    raise TransientAuthError("Dhan token renewal failed")
+
+
+def ensure_access_token(
+    allow_fresh_totp: bool = False,
+    now: Optional[datetime] = None,
+) -> DhanCredentials:
+    """Single-flight ensure for an active or renewed token."""
+    with _TOKEN_LOCK:
+        credentials = load_credentials()
+        if credentials is None:
+            token = os.getenv("DHAN_ACCESS_TOKEN", "").strip()
+            client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+            if token and client_id:
+                credentials = DhanCredentials(client_id, token)
+        if credentials is None:
+            raise AuthError("No Dhan credentials are available")
+
+        state, _expiry, _remaining = inspect_token_state(credentials, now=now)
+        if state == TokenState.ACTIVE_VALID:
+            return credentials
+        if state == TokenState.EXPIRED:
+            if allow_fresh_totp:
+                return generate_fresh_token(
+                    client_id=credentials.client_id,
+                )
+            raise ExpiredTokenError(
+                "Dhan access token is expired; re-authenticate through TOTP or Web"
+            )
+        if state in {TokenState.EXPIRING_SOON, TokenState.UNPARSEABLE_EXP}:
+            try:
+                return renew_active_token(credentials, now=now)
+            except ExpiredTokenError:
+                if allow_fresh_totp:
+                    return generate_fresh_token(client_id=credentials.client_id)
+                raise
+        raise AuthError("Dhan token lifecycle state is unknown")
 
 
 def get_access_token() -> str:
@@ -112,13 +588,13 @@ def get_client_id() -> str:
     Raises:
         ValueError: If no client ID is available
     """
-    credentials = load_credentials()
-    if credentials:
-        return credentials.client_id
-
     env_client_id = os.getenv("DHAN_CLIENT_ID")
     if env_client_id and env_client_id != "YOUR_CLIENT_ID":
         return env_client_id
+
+    credentials = load_credentials()
+    if credentials:
+        return credentials.client_id
 
     raise ValueError(
         "No client ID found. Run 'python auth.py' to authenticate, "
@@ -256,17 +732,23 @@ def totp_login() -> DhanCredentials:
     print("=" * 60)
     print()
 
-    client_id = input("Client ID: ").strip()
+    client_id = os.getenv("DHAN_CLIENT_ID", "").strip()
+    if not client_id:
+        client_id = input("Client ID: ").strip()
     if not client_id:
         print("Error: Client ID is required")
         sys.exit(1)
 
-    pin = input("PIN: ").strip()
+    pin = os.getenv("DHAN_PIN", "").strip()
+    if not pin:
+        pin = input("PIN: ").strip()
     if not pin:
         print("Error: PIN is required")
         sys.exit(1)
 
-    totp = input("TOTP (from authenticator app): ").strip()
+    totp = os.getenv("DHAN_TOTP_CODE", "").strip()
+    if not totp:
+        totp = input("TOTP (from authenticator app): ").strip()
     if not totp:
         print("Error: TOTP is required")
         sys.exit(1)
@@ -274,25 +756,18 @@ def totp_login() -> DhanCredentials:
     print()
     print("Generating access token...")
 
-    # Initialize DhanLogin and generate token
-    dhan_login = DhanLogin(client_id)
-
     try:
-        token_data = dhan_login.generate_token(pin, totp)
-        access_token = token_data.get("access_token", token_data)
-        if isinstance(access_token, dict):
-            access_token = access_token.get("accessToken", str(token_data))
-        print("[OK] Access token generated!")
-    except Exception as e:
-        print(f"Error generating token: {e}")
+        credentials = generate_fresh_token(
+            client_id=client_id,
+            pin=pin,
+            totp_code=totp,
+        )
+    except AuthError as error:
+        print(f"Error generating token: {redact_sensitive(error)}")
         sys.exit(1)
-
-    # Create and save credentials
-    credentials = DhanCredentials(
-        client_id=client_id,
-        access_token=str(access_token),
-    )
-    save_credentials(credentials)
+    except Exception as error:
+        print(f"Error generating token: {redact_sensitive(error)}")
+        sys.exit(1)
 
     print()
     print("=" * 60)
@@ -309,16 +784,18 @@ def renew_token() -> None:
     if not credentials:
         print("No saved credentials. Run 'python auth.py' first.")
         sys.exit(1)
-
-    print("Renewing access token...")
-
-    dhan_login = DhanLogin(credentials.client_id)
     try:
-        dhan_login.renew_token(credentials.access_token)
+        renew_active_token(credentials)
         print("[OK] Token renewed successfully!")
-    except Exception as e:
-        print(f"Error renewing token: {e}")
-        print("You may need to re-authenticate with 'python auth.py'")
+    except ExpiredTokenError as error:
+        print(f"Renewal blocked: {redact_sensitive(error)}")
+        print("Re-authenticate via 'python auth.py --totp' or the Web OAuth flow.")
+        sys.exit(1)
+    except AuthError as error:
+        print(f"Renewal failed: {redact_sensitive(error)}")
+        sys.exit(1)
+    except Exception as error:
+        print(f"Renewal failed: {redact_sensitive(error)}")
         sys.exit(1)
 
 
@@ -342,17 +819,11 @@ def show_status() -> None:
     if credentials:
         print("[OK] Authenticated (saved token)")
         print(f"  Client ID: {credentials.client_id}")
-        print(f"  Token: {credentials.access_token[:20]}...")
         print(f"  Token file: {TOKEN_FILE}")
-
-        # Try to validate profile
-        try:
-            dhan_login = DhanLogin(credentials.client_id)
-            user_info = dhan_login.user_profile(credentials.access_token)
-            print(f"  User: {user_info.get('name', 'Unknown')}")
-            print("  Status: Valid")
-        except Exception:
-            print("  Status: Token may be expired")
+        state, _expiry, remaining = inspect_token_state(credentials)
+        print(f"  Status: {state.value}")
+        if remaining:
+            print(f"  Remaining TTL: {remaining} seconds")
     else:
         env_token = os.getenv("DHAN_ACCESS_TOKEN")
         if env_token and env_token != "YOUR_ACCESS_TOKEN":

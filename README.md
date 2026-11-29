@@ -16,7 +16,7 @@ A high-frequency scalping bot for Bank Nifty options using the [DhanHQ API](http
 
 - **High-Frequency Scalping** - Optimized for quick entry/exit on Bank Nifty options
 - **Async Event-Driven Architecture** - Efficient processing with asyncio queues
-- **Dual Momentum Strategy** - Combines EMA, RSI, and MACD for signal generation
+- **Indicator Strategy** - Combines EMA, RSI, and candle-derived session VWAP
 - **Real-Time Candle Building** - Constructs OHLCV candles from tick data
 - **WebSocket Market Feed** - Live streaming data via DhanHQ WebSocket
 - **Risk Management** - Configurable stop-loss, targets, and trailing stops
@@ -45,7 +45,7 @@ dhan-trader-bot/
 ├── main.py           # Core orchestrator and trading engine
 ├── auth.py           # OAuth authentication (run: python auth.py)
 ├── strategy.py       # Dual momentum scalping strategy
-├── indicators.py     # Technical indicators (EMA, RSI, MACD, ATR)
+├── indicators.py     # Technical indicators (EMA, RSI, VWAP, ATR)
 ├── candle_builder.py # Real-time OHLCV candle construction
 ├── order_manager.py  # Order execution and position management
 ├── market_feed.py    # DhanHQ WebSocket market data handler
@@ -143,10 +143,13 @@ DHAN_ACCESS_TOKEN=your_access_token
 python main.py
 ```
 
-**Live Trading Mode:**
+**Live Trading Mode (not validated; do not use):**
 ```bash
 python main.py --live
 ```
+
+`--live` requests live mode, but real order execution remains blocked until every
+fail-closed `.env` guard and valid credential check passes.
 
 **Test API Connection:**
 ```bash
@@ -154,6 +157,96 @@ python main.py --test-connection
 ```
 
 ## ⚙️ Configuration
+
+### Runtime modes via `.env`
+
+Copy `.env.example` to `.env` for local configuration. `.env` is ignored by Git.
+Environment variables take precedence over saved authentication values.
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Supported execution modes:
+
+- `TRADING_MODE=PAPER` - uses the existing mock feed and simulated order flow.
+- `TRADING_MODE=PAPER_END` - disables new entries, optionally closes/open settles paper
+  positions, flushes only the active candle state, and writes a structured paper summary.
+- `TRADING_MODE=LIVE` - fail-closed live mode. It is blocked unless every live guard is
+  explicitly enabled.
+
+The safe `.env.example` defaults are:
+
+```text
+TRADING_MODE=PAPER
+PAPER_TRADING=true
+LIVE_TRADING_MODE=false
+ALLOW_LIVE_ORDERS=false
+LIVE_FEED_VALIDATED=false
+LIVE_ORDER_GUARD_VALIDATED=false
+FEED_MODE=PAPER
+```
+
+Live mode additionally requires:
+
+```text
+LIVE_TRADING_MODE=true
+ALLOW_LIVE_ORDERS=true
+LIVE_FEED_VALIDATED=true
+LIVE_ORDER_GUARD_VALIDATED=true
+FEED_MODE=LIVE
+WS_SUBSCRIPTION_MODE=LIVE
+```
+
+and a valid `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN`.
+
+### Token lifecycle
+
+The authentication module supports:
+
+- JWT `exp` and explicit `expiryTime` introspection.
+- Active-token renewal through `GET /v2/RenewToken`.
+- Explicit expired-token rejection instead of unsafe renewal retries.
+- Bounded transient retries for transport, `429`, and `5xx` failures.
+- TOTP access-token generation through `POST /app/generateAccessToken`.
+- Profile verification through `GET /v2/profile`.
+- Single-flight renewal locking.
+- Atomic `.dhan_token.json` persistence.
+- Optional atomic `DHAN_ACCESS_TOKEN` update in `.env`.
+
+Renewed credentials are stored atomically in `.dhan_token.json`. This file and
+`.env` are git-ignored. Live CLI preflight checks token lifecycle only after all
+live mode guards pass.
+
+Live token operations do not change `TRADING_MODE`, live order authorization,
+feed validation, or order-guard validation.
+
+`LIVE_FEED_VALIDATED` and `LIVE_ORDER_GUARD_VALIDATED` must represent real operator
+verification, not placeholders. Live LTT decoding, volume semantics, Dhan Scrip Master
+IDs, WebSocket behavior, reconnect behavior, and queue-overflow behavior remain
+`UNVERIFIED` or `NOT_OBSERVED` until proven.
+
+PAPER_END settings:
+
+```text
+PAPER_END_FLATTEN_POSITIONS=true
+PAPER_END_FINALIZE_METRICS=true
+PAPER_END_SAVE_SUMMARY=true
+PAPER_END_SUMMARY_PATH=artifacts/paper_end_summary.json
+TRADING_START_TIME=09:15
+TRADING_END_TIME=15:30
+```
+
+PAPER_END summaries contain modeled paper P&L only. Fees and slippage are marked
+`NOT_OBSERVED` unless measured locally. No live orders are routed in PAPER_END.
+
+CLI overrides still cannot bypass live guards:
+
+```powershell
+python main.py --paper
+python main.py --paper-end
+python main.py --live
+```
 
 Edit `config.py` to customize:
 
@@ -171,18 +264,36 @@ Edit `config.py` to customize:
 
 ## 📊 Strategy Overview
 
-The bot uses a **Dual Momentum Strategy**:
+The bot uses these indicators:
 
-1. **EMA Crossover** - Price crossing above/below 9-period EMA
+1. **EMA Position** - Close above/below the 9-period EMA
 2. **RSI Filter** - RSI > 60 for longs, RSI < 40 for shorts
-3. **MACD Confirmation** - MACD histogram direction alignment
+3. **Session VWAP Position** - Close above/below candle-derived session VWAP
 
 ### Entry Conditions
 
 | Signal | Conditions |
 |--------|------------|
-| **LONG** | Price > EMA(9) + RSI > 60 + MACD histogram positive |
-| **SHORT** | Price < EMA(9) + RSI < 40 + MACD histogram negative |
+| **LONG** | Close > EMA(9), close > session VWAP, RSI > 60 |
+| **SHORT** | Close < EMA(9), close < session VWAP, RSI < 40 |
+
+Only completed candles enter indicators. Session VWAP is computed from candle
+typical prices and explicitly incremental observed volumes; it is an estimate,
+not trade-by-trade VWAP. It resets by IST date and retains session totals even
+after the 100-candle history rolls over. Missing or unverified volume, an
+observed missing candle, or a start after the 09:15 candle makes session VWAP
+unavailable, blocking signals for that session. Missing candles are reported
+and skipped; no synthetic replacement or historical recovery is performed.
+
+PAPER currently uses a random mock feed: its ticks and volumes are synthetic,
+not evidence of Dhan data quality or real fills. Live parser input must have a
+timezone-aware exchange time or epoch, a matching subscription, and a fresh,
+positive LTP. DhanHQ 2.2.0 converts its LTT to a time-only string, so those SDK
+messages are rejected rather than assigned a guessed date. SDK volume
+semantics and the configured instrument identity remain unverified; live
+volume is therefore not used as verified incremental volume. The existing
+SDK feed loop and reconnect behavior have not been validated; do not enable
+LIVE trading.
 
 ### Exit Conditions
 
