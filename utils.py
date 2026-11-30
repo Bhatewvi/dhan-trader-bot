@@ -8,7 +8,7 @@ import functools
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as clock_time, timedelta
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 

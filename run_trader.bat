@@ -24,7 +24,7 @@ echo 2. PAPER_END - stop entries and create paper summary
 echo 3. LIVE - blocked unless every live guard passes
 echo 4. Test Dhan API connection
 echo 5. Run full test suite
-echo 6. PAPER LIVE DATA - simulated options using Dhan data until 15:00 IST
+echo 6. PAPER LIVE DATA - simulated Dhan options; hard cutoff at 15:00 IST
 echo 7. Restart PAPER LIVE DATA - force-stop verified runners and resume
 echo 8. LIVE READINESS CHECK - read-only validation, no orders placed
 echo.

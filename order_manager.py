@@ -29,7 +29,17 @@ from config import (
     validate_live_mode,
 )
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
-from utils import SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger
+from utils import (
+    SLUpdateThrottle,
+    Throttle,
+    async_retry,
+    get_expiry_string,
+    logger,
+    select_active_expiry,
+    trading_deadline,
+)
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class OrderManager:

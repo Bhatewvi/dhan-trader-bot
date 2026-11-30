@@ -301,6 +301,11 @@ class ScalpingBot:
             await self.enter_paper_end("WEEKEND_SAFE_DEFAULT")
             self._shutdown_event.set()
             return
+        now = datetime.now(IST)
+        if now >= trading_deadline(now, TRADING_END_TIME):
+            logger.warning("Session cutoff reached; refusing to start market workers")
+            await self.shutdown()
+            return
         logger.info("🚀 BANK NIFTY SCALPING BOT STARTING")
         logger.info(
             f"   Mode: {'PAPER TRADING' if self.paper_trading else 'LIVE TRADING'}"
