@@ -1,5 +1,5 @@
 """
-Data models for Bank Nifty Scalping Bot.
+Data models for NIFTY options trading.
 Defines core data structures used throughout the application.
 """
 

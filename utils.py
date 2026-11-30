@@ -1,5 +1,5 @@
 """
-Utility functions for Bank Nifty Scalping Bot.
+Utility functions for NIFTY options trading.
 Includes expiry calculation, throttling, logging, and helper functions.
 """
 
@@ -8,10 +8,10 @@ import functools
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 
-from config import LOG_FILE, LOG_LEVEL
+from config import LOG_FILE, LOG_LEVEL, STRIKE_INTERVAL
 
 # =============================================================================
 # LOGGING SETUP
@@ -79,39 +79,65 @@ logger = setup_logging()
 
 def get_next_weekly_expiry(reference_date: Optional[datetime] = None) -> datetime:
     """
-    Calculate the next weekly expiry date (Thursday) for Bank Nifty.
+    Calculate the next Tuesday expiry for paper-only mock option tokens.
+
+    Live contracts use the expiry list returned by the exchange API.
 
     Args:
         reference_date: Date to calculate from (default: today)
 
     Returns:
-        datetime: Next Thursday expiry date
+        datetime: Next Tuesday expiry date
     """
     if reference_date is None:
         reference_date = datetime.now()
 
-    # Thursday is weekday 3 (Monday=0, Thursday=3)
-    days_until_thursday = (3 - reference_date.weekday()) % 7
+    # Tuesday is weekday 1 (Monday=0, Tuesday=1)
+    days_until_tuesday = (1 - reference_date.weekday()) % 7
 
-    # If today is Thursday after market hours, get next week's expiry
-    if days_until_thursday == 0 and reference_date.hour >= 15:
-        days_until_thursday = 7
+    # If today is Tuesday after market hours, get next week's expiry
+    if days_until_tuesday == 0 and reference_date.hour >= 15:
+        days_until_tuesday = 7
 
-    expiry_date = reference_date + timedelta(days=days_until_thursday)
+    expiry_date = reference_date + timedelta(days=days_until_tuesday)
 
     # Return date at market close time
     return expiry_date.replace(hour=15, minute=30, second=0, microsecond=0)
 
 
+def select_active_expiry(
+    expiries: object, reference_date: Optional[date] = None
+) -> str:
+    """Select the nearest non-expired date from the broker's expiry list."""
+    if not isinstance(expiries, list) or not expiries:
+        raise ValueError("Invalid option expiry response")
+    today = reference_date or date.today()
+    eligible: list[tuple[date, str]] = []
+    for expiry in expiries:
+        if not isinstance(expiry, str):
+            raise ValueError("Invalid option expiry")
+        try:
+            expiry_date = date.fromisoformat(expiry)
+        except ValueError as error:
+            raise ValueError("Invalid option expiry") from error
+        if expiry_date >= today:
+            eligible.append((expiry_date, expiry))
+    if not eligible:
+        raise ValueError("No current option expiry")
+    return min(eligible)[1]
+
+
 def get_expiry_string(expiry_date: Optional[datetime] = None) -> str:
     """
-    Get expiry date in API format (YYYY-MM-DD).
+    Format the paper-only fallback expiry for a mock option token.
+
+    Live contracts use the expiry list returned by the exchange API.
 
     Args:
-        expiry_date: Expiry datetime (default: next weekly expiry)
+        expiry_date: Optional mock-token expiry datetime
 
     Returns:
-        str: Formatted expiry string
+        str: ISO date string for a mock option token
     """
     if expiry_date is None:
         expiry_date = get_next_weekly_expiry()
@@ -121,7 +147,7 @@ def get_expiry_string(expiry_date: Optional[datetime] = None) -> str:
 
 def get_monthly_expiry(reference_date: Optional[datetime] = None) -> datetime:
     """
-    Calculate the monthly expiry (last Thursday of the month).
+    Legacy last-Thursday monthly date helper; not used for active contracts.
 
     Args:
         reference_date: Date to calculate from (default: today)
@@ -370,13 +396,15 @@ def time_to_market_open() -> Optional[timedelta]:
 # =============================================================================
 
 
-def calculate_atm_strike(spot_price: float, strike_interval: int = 100) -> int:
+def calculate_atm_strike(
+    spot_price: float, strike_interval: int = STRIKE_INTERVAL
+) -> int:
     """
     Calculate At-The-Money strike price.
 
     Args:
         spot_price: Current spot price of the index
-        strike_interval: Strike price interval (100 for Bank Nifty)
+        strike_interval: Strike price interval from instrument configuration
 
     Returns:
         int: ATM strike price
@@ -385,7 +413,7 @@ def calculate_atm_strike(spot_price: float, strike_interval: int = 100) -> int:
 
 
 def get_strike_range(
-    atm_strike: int, num_strikes: int = 5, interval: int = 100
+    atm_strike: int, num_strikes: int = 5, interval: int = STRIKE_INTERVAL
 ) -> list[int]:
     """
     Get a range of strikes around ATM.

@@ -1,6 +1,6 @@
 # 🗺️ Roadmap to v1.5.0
 
-> **Vision**: Transform the Bank Nifty Scalping Bot into a production-ready, multi-strategy trading platform with advanced analytics and risk management.
+> **Vision**: Transform the NIFTY Scalping Bot into a production-ready, multi-strategy trading platform with advanced analytics and risk management.
 
 ---
 

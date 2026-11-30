@@ -1,3 +1,3 @@
 """
-Test suite for Bank Nifty Scalping Bot.
+Test suite for NIFTY options trading.
 """

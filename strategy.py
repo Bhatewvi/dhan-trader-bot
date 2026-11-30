@@ -1,5 +1,5 @@
 """
-Strategy Engine (AlphaEngine) for Bank Nifty Scalping Bot.
+Strategy Engine (AlphaEngine) for NIFTY options trading.
 Generates trading signals based on technical indicators.
 """
 

@@ -1,5 +1,5 @@
 """
-Configuration module for Bank Nifty High-Frequency Scalping Bot.
+Configuration module for NIFTY options trading.
 Store sensitive credentials and strategy parameters here.
 """
 
@@ -175,8 +175,8 @@ def preflight_live_auth() -> None:
 # =============================================================================
 # INDEX CONFIGURATION
 # =============================================================================
-INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "NIFTY BANK")
-INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "25")  # UNVERIFIED unless confirmed from Scrip Master
+INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "NIFTY")
+INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "13")
 INDEX_EXCHANGE_SEGMENT = os.getenv("INDEX_EXCHANGE_SEGMENT", "IDX_I")
 FEED_MODE = os.getenv("FEED_MODE", "PAPER").strip().upper()
 WS_SUBSCRIPTION_MODE = os.getenv("WS_SUBSCRIPTION_MODE", "FULL").strip().upper()
@@ -191,7 +191,8 @@ DHAN_PERSIST_TOKEN_TO_ENV = _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False)
 # =============================================================================
 # POSITION SIZING
 # =============================================================================
-LOT_SIZE = _env_int("LOT_SIZE", 15)  # Bank Nifty lot size
+LOT_SIZE = _env_int("LOT_SIZE", 65)
+STRIKE_INTERVAL = _env_int("STRIKE_INTERVAL", 50)
 NUM_LOTS = _env_int("NUM_LOTS", 2)  # Number of lots to trade
 QUANTITY = LOT_SIZE * NUM_LOTS  # Total quantity per trade
 

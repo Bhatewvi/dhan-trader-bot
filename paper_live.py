@@ -1,4 +1,4 @@
-"""Paper-only Bank Nifty options simulation using Dhan market data."""
+"""Paper-only NIFTY options simulation using Dhan market data."""
 
 import argparse
 import io
@@ -21,6 +21,9 @@ from dhanhq import dhanhq
 
 from auth import TransientAuthError, verify_profile
 from config import (
+    INDEX_EXCHANGE_SEGMENT,
+    INDEX_SECURITY_ID,
+    INDEX_SYMBOL,
     MAX_DAILY_LOSS,
     MAX_POSITION_HOLD_MINUTES,
     NUM_LOTS,
@@ -40,11 +43,11 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
-from utils import logger
+from utils import logger, select_active_expiry
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-INDEX_ID = 25
+INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
@@ -262,12 +265,14 @@ def select_future(master, today):
     rows = master[
         (master["SEM_EXM_EXCH_ID"] == "NSE")
         & (master["SEM_INSTRUMENT_NAME"] == "FUTIDX")
-        & master["SEM_TRADING_SYMBOL"].str.startswith("BANKNIFTY-", na=False)
+        & master["SEM_TRADING_SYMBOL"].str.startswith(
+            f"{INDEX_SYMBOL}-", na=False
+        )
     ].copy()
     rows["expiry"] = pd.to_datetime(rows["SEM_EXPIRY_DATE"], errors="coerce")
     rows = rows[rows["expiry"].dt.date >= today].sort_values("expiry")
     if rows.empty:
-        raise RuntimeError("No current Bank Nifty futures contract in instrument master")
+        raise RuntimeError("No current NIFTY futures contract in instrument master")
     return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"])
 
 
@@ -276,7 +281,9 @@ def option_lot_size(master, security_id):
         (master["SEM_EXM_EXCH_ID"] == "NSE")
         & (master["SEM_INSTRUMENT_NAME"] == "OPTIDX")
         & (master["SEM_SMST_SECURITY_ID"] == str(security_id))
-        & master["SEM_TRADING_SYMBOL"].str.startswith("BANKNIFTY-", na=False)
+        & master["SEM_TRADING_SYMBOL"].str.startswith(
+            f"{INDEX_SYMBOL}-", na=False
+        )
     ]
     if len(rows) != 1:
         raise RuntimeError("Option contract is missing or ambiguous in instrument master")
@@ -705,16 +712,17 @@ class PaperLive:
             stop_points = PAPER_LIVE_ATR_STOP_MULTIPLIER * atr
             target_points = PAPER_LIVE_ATR_TARGET_MULTIPLIER * atr
         if self._expiries is None:
-            expiries = self.request_data("data", self.client.expiry_list, INDEX_ID, "IDX_I").get("data")
+            expiries = self.request_data(
+                "data", self.client.expiry_list, INDEX_ID, INDEX_EXCHANGE_SEGMENT
+            ).get("data")
             if not isinstance(expiries, list):
                 raise ValueError("Invalid option expiry response")
             self._expiries = expiries
         expiries = self._expiries
-        eligible = sorted(x for x in expiries if x >= now.date().isoformat())
-        if not eligible:
-            raise ValueError("No current option expiry")
-        expiry = eligible[0]
-        chain = self.request_data("chain", self.client.option_chain, INDEX_ID, "IDX_I", expiry).get("data")
+        expiry = select_active_expiry(expiries, now.date())
+        chain = self.request_data(
+            "chain", self.client.option_chain, INDEX_ID, INDEX_EXCHANGE_SEGMENT, expiry
+        ).get("data")
         if not isinstance(chain, dict) or not chain.get("oc"):
             raise ValueError("Invalid option chain")
         spot = float(chain["last_price"])

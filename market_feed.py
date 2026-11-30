@@ -1,5 +1,5 @@
 """
-Market Feed Handler for Bank Nifty Scalping Bot.
+Market Feed Handler for NIFTY options trading.
 Manages WebSocket connection to Dhan for real-time market data.
 """
 
@@ -75,7 +75,7 @@ class MarketFeedHandler:
         logger.info(f"Added instrument: {security_id} on exchange {exchange}")
 
     def add_index(self, security_id: str = INDEX_SECURITY_ID):
-        """Add Bank Nifty index for subscription."""
+        """Add the configured NIFTY index for subscription."""
         # Index is on IDX segment
         self.instruments.append((MarketFeed.IDX, security_id, MarketFeed.Full))
         logger.info(f"Added index: {security_id}")

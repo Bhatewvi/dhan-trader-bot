@@ -1,5 +1,5 @@
 """
-Technical Indicators for Bank Nifty Scalping Bot.
+Technical indicators for NIFTY options trading.
 Uses TA-Lib for high-performance indicator calculation.
 """
 

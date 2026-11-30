@@ -1,5 +1,5 @@
 """
-Candle Builder for Bank Nifty Scalping Bot.
+Candle Builder for NIFTY options trading.
 Aggregates tick data into OHLCV candles.
 """
 

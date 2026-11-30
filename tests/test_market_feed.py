@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from dhanhq import MarketFeed
 
+from config import INDEX_SECURITY_ID
 from market_feed import MarketFeedHandler
 
 
@@ -13,7 +14,7 @@ NOW = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
 def _handler():
     queue = asyncio.Queue()
     handler = MarketFeedHandler(queue, clock_fn=lambda: NOW)
-    handler.add_index("25")
+    handler.add_index()
     return handler, queue
 
 
@@ -26,8 +27,13 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
     handler, queue = _handler()
     asyncio.run(
         handler._process_message(
-            {"security_id": 25, "exchange_segment": MarketFeed.IDX,
-             "LTP": "100.25", "LTT": ltt, "volume": 50}
+            {
+                "security_id": int(INDEX_SECURITY_ID),
+                "exchange_segment": MarketFeed.IDX,
+                "LTP": "100.25",
+                "LTT": ltt,
+                "volume": 50,
+            }
         )
     )
     tick = queue.get_nowait()
@@ -45,14 +51,14 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
         {"LTT": (NOW + timedelta(seconds=1)).isoformat()},
         {"LTT": (NOW - timedelta(seconds=4)).isoformat()},
         {"LTP": "nan"},
-        {"security_id": 13},
+        {"security_id": 25},
         {"exchange_segment": MarketFeed.NSE_FNO},
     ],
 )
 def test_invalid_or_unsubscribed_packets_are_rejected(overrides):
     handler, queue = _handler()
     packet = {
-        "security_id": 25,
+        "security_id": int(INDEX_SECURITY_ID),
         "exchange_segment": MarketFeed.IDX,
         "LTP": "100.25",
         "LTT": NOW.isoformat(),
@@ -66,7 +72,11 @@ def test_missing_ltt_is_rejected():
     handler, queue = _handler()
     asyncio.run(
         handler._process_message(
-            {"security_id": 25, "exchange_segment": MarketFeed.IDX, "LTP": "100"}
+            {
+                "security_id": int(INDEX_SECURITY_ID),
+                "exchange_segment": MarketFeed.IDX,
+                "LTP": "100",
+            }
         )
     )
     assert queue.empty()
