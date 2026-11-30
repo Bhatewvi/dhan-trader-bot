@@ -213,6 +213,42 @@ New trades record the observed best bid, best ask, spread and local quote
 observation time and entry-filter settings; these are not exchange depth-update
 timestamps.
 
+### PAPER LIVE DATA step trail
+
+`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium step
+trail for BANKNIFTY positions in menu 6/7. Before a verified full-quantity
+executable sell bid reaches entry +25 points, the initial stop is unchanged.
+At +25, the trailing floor arms at entry +20; at +30 it rises to +25; at +35
+it rises to +30. Higher observed peaks ratchet in whole 5-point steps, never
+downward. Activation and step sizes can be set with
+`PAPER_LIVE_TRAILING_ACTIVATION_POINTS` and
+`PAPER_LIVE_TRAILING_STEP_POINTS`; both must be positive and activation must
+be at least one step. The default target (+40), initial stop (-20), 30-minute
+hold, 15:00 IST cutoff, quantity, and all quote-validity/depth checks remain
+in force. No new market-data requests or scaling into positions are added.
+
+The cutoff/forced exit, initial stop, target, and max-hold checks retain their
+existing priority; otherwise a bid at/below the active floor exits with reason
+`TRAILING_STOP`. A jump straight to the target exits as `TARGET`, not as a trail
+step. A gap through the floor exits at the verified executable bid, **not** at
+a fabricated floor price. Quote sampling/request latency can miss intratick
+peaks and delay exits; no locked-in profit or exact fill is guaranteed.
+
+Peak bid and floor are saved in the position's `step_trail` and survive resume.
+Legacy open positions without trail history begin tracking at the next valid
+quote; older persisted trailing-stop state is migrated without loosening its
+floor. Set `PAPER_LIVE_STEP_TRAIL_ENABLED=false` to stop new arming/ratcheting.
+Any already-persisted floor remains enforceable so disabling the feature
+cannot loosen an existing stop. If the new toggle is unset, the legacy
+`PAPER_LIVE_TRAILING_STOP_ENABLED` environment variable is still honored. The
+unrelated main bot's `TRAILING_STOP_ENABLED` setting is not used by this rule.
+
+`PAPER_STEP_TRAIL` JSON events log `TRAIL_ARMED`, `TRAIL_STEPPED`, and
+`TRAILING_STOP`, with security ID, side, strike, entry price, observed peak,
+trigger bid, floor, quantity, lot size, lots, and IST timestamp. `exit_price`
+is null for arm/step events and the actual simulated bid fill for trail exits.
+Closed trades retain that state and `net_pnl=null`; fees are still not modeled.
+
 LTT and spread rejections produce `PAPER_QUOTE_REJECTED` JSON warnings in the
 console and application log (`logs/trading.log` by default, overridable with
 `LOG_FILE`). Records include the security ID, order/option side and strike
@@ -247,19 +283,6 @@ together, entries are skipped when ATR is not yet computable, and the
 futures-point ATR is applied directly to the option premium without a delta
 adjustment (an unmodeled approximation). Exits are never blocked by either
 control, and indicator math is unchanged.
-
-For BANKNIFTY, PAPER LIVE DATA also supports a configurable bid-based
-step-trailing stop. By default it arms at +25 option points and initially
-protects +20 points; each additional +5-point peak raises the floor by +5,
-through the existing target. `PAPER_LIVE_TRAILING_STOP_ENABLED=false`
-prevents new trails and preserves an already-armed floor on an open position.
-For a position without an armed trail, the original initial stop remains.
-Activation and step
-sizes can be set with `PAPER_LIVE_TRAILING_ACTIVATION_POINTS` and
-`PAPER_LIVE_TRAILING_STEP_POINTS`; activation must be at least one step.
-Trail arm, step, and exit events are written as structured `PAPER_TRAIL_*`
-records. The existing target, max-hold, daily cutoff, and paper-only order
-guard remain in force.
 
 The runner spaces quote, historical-data and option-chain requests and retries
 `RL001` with backoff; it caches the expiry list, not executable quotes. These

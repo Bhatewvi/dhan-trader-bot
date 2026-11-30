@@ -109,7 +109,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
-    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", True)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_ACTIVATION_POINTS", 25.0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STEP_POINTS", 5.0)
     monkeypatch.setattr(paper_live, "NUM_LOTS", 2)
@@ -395,6 +395,8 @@ def make_entry_bot(tmp_path, atr=None):
 
 def make_open_banknifty_position(tmp_path, monkeypatch):
     monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "BANKNIFTY")
+    monkeypatch.setattr(paper_live, "INDEX_SECURITY_ID", "25")
+    monkeypatch.setattr(paper_live, "INDEX_ID", 25)
     monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
     monkeypatch.setattr(paper_live, "TARGET_POINTS", 40.0)
     monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 30)
@@ -406,6 +408,277 @@ def make_open_banknifty_position(tmp_path, monkeypatch):
 
 LONG_SIGNAL = {"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}
 NO_SIGNAL = {"close": 100, "ema_9": 100, "vwap": 105, "rsi": 50}
+
+
+@pytest.fixture
+def step_trail_bot(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "BANKNIFTY")
+    monkeypatch.setattr(paper_live, "INDEX_SECURITY_ID", "25")
+    monkeypatch.setattr(paper_live, "INDEX_ID", 25)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    yield bot
+    bot.client.place_order.assert_not_called()
+    bot.client.modify_order.assert_not_called()
+    bot.client.cancel_order.assert_not_called()
+
+
+def set_exit_bid(bot, gain, now=NOW):
+    bid = round(bot.position["entry_price"] + gain, 6)
+    bot.client.quote_data.return_value = {
+        "status": "success", "data": quote(now, bid=bid, ask=bid + 1, quantity=130),
+    }
+
+
+def test_step_trail_arms_steps_and_never_ratchets_down(step_trail_bot, caplog):
+    bot = step_trail_bot
+    caplog.set_level("INFO", logger="scalping_bot")
+    entry, initial_stop = bot.position["entry_price"], bot.position["stop_loss"]
+    for gain, floor in [
+        (24.99, None), (25, 20), (29.99, 20), (30, 25),
+        (34.99, 25), (35, 30), (34, 30), (31, 30),
+    ]:
+        set_exit_bid(bot, gain)
+        bot.maybe_exit()
+        assert bot.position is not None
+        expected = None if floor is None else entry + floor
+        assert bot.position["step_trail"]["stop_price"] == expected
+        assert bot.position["stop_loss"] == initial_stop
+    saved = json.loads(bot.report_path.read_text())["open_position"]["step_trail"]
+    assert saved == {"peak_bid": entry + 35, "stop_price": entry + 30}
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position["quantity"] == 130
+    assert bot.client.option_chain.call_count == 1
+    events = [
+        json.loads(record.message.split("PAPER_STEP_TRAIL ", 1)[1])
+        for record in caplog.records if "PAPER_STEP_TRAIL " in record.message
+    ]
+    assert [event["reason"] for event in events] == [
+        "TRAIL_ARMED", "TRAIL_STEPPED", "TRAIL_STEPPED",
+    ]
+    assert [event["trailed_stop_price"] for event in events] == [
+        entry + 20, entry + 25, entry + 30,
+    ]
+    assert events[0]["entry_price"] == entry
+    assert events[0]["peak_bid"] == events[0]["trigger_bid"] == entry + 25
+    assert events[0]["points"] == 25
+    assert events[0]["timestamp"] == NOW.isoformat()
+    assert all(event["exit_price"] is None for event in events)
+
+
+@pytest.mark.parametrize("gain", [20, 18])
+def test_step_trail_exit_uses_actual_bid_not_floor(step_trail_bot, caplog, gain):
+    bot = step_trail_bot
+    caplog.set_level("INFO", logger="scalping_bot")
+    entry = bot.position["entry_price"]
+    set_exit_bid(bot, 25)
+    bot.maybe_exit()
+    set_exit_bid(bot, gain)
+    bot.maybe_exit()
+    assert bot.position is None
+    trade = json.loads(bot.report_path.read_text())["closed_trades"][0]
+    assert trade["exit_reason"] == "TRAILING_STOP"
+    assert trade["exit_price"] == entry + gain
+    assert trade["gross_pnl"] == gain * 130
+    assert trade["net_pnl"] is None
+    event = json.loads(next(
+        record.message.split("PAPER_STEP_TRAIL ", 1)[1]
+        for record in caplog.records
+        if '"reason":"TRAILING_STOP"' in record.message
+    ))
+    assert event["exit_price"] == event["trigger_bid"] == entry + gain
+    assert event["trailed_stop_price"] == entry + 20
+    assert event["peak_bid"] == entry + 25
+    assert event["points"] == gain
+    assert event["timestamp"] == NOW.isoformat()
+
+
+@pytest.mark.parametrize("gain", [40, 45])
+def test_step_trail_does_not_replace_target(step_trail_bot, gain, caplog):
+    bot = step_trail_bot
+    set_exit_bid(bot, gain)
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][0]["exit_reason"] == "TARGET"
+    assert not any("PAPER_STEP_TRAIL " in record.message for record in caplog.records)
+
+
+def test_step_trail_can_skip_steps_and_uses_decimal_gain_boundaries(step_trail_bot):
+    bot = step_trail_bot
+    bot.position.update(entry_price=100.1, stop_loss=80.1, target=140.1, side="PE")
+    set_exit_bid(bot, 35)
+    bot.maybe_exit()
+    assert bot.position["step_trail"] == {"peak_bid": 135.1, "stop_price": 130.1}
+
+
+def test_step_trail_uses_configured_activation_and_step(step_trail_bot, monkeypatch):
+    bot = step_trail_bot
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_ACTIVATION_POINTS", 10.0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STEP_POINTS", 3.5)
+
+    set_exit_bid(bot, 10)
+    bot.maybe_exit()
+    assert bot.position["step_trail"]["stop_price"] == pytest.approx(
+        bot.position["entry_price"] + 6.5
+    )
+
+    set_exit_bid(bot, 13.5)
+    bot.maybe_exit()
+    assert bot.position["step_trail"]["stop_price"] == pytest.approx(
+        bot.position["entry_price"] + 10
+    )
+
+
+def test_step_trail_disabled_preserves_original_exits(step_trail_bot, monkeypatch, caplog):
+    bot = step_trail_bot
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", False)
+    for gain in (25, 35, 19):
+        set_exit_bid(bot, gain)
+        bot.maybe_exit()
+        assert bot.position is not None
+        assert bot.position["step_trail"]["stop_price"] is None
+    set_exit_bid(bot, -20)
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == "STOP_LOSS"
+    assert not any("PAPER_STEP_TRAIL " in record.message for record in caplog.records)
+
+
+def test_step_trail_never_arms_on_ask_instead_of_exit_bid(step_trail_bot):
+    bot = step_trail_bot
+    entry = bot.position["entry_price"]
+    bot.client.quote_data.return_value = {
+        "status": "success",
+        "data": quote(NOW, bid=entry + 24, ask=entry + 50, quantity=130),
+    }
+    bot.maybe_exit()
+    assert bot.position is not None
+    assert bot.position["step_trail"]["stop_price"] is None
+
+
+@pytest.mark.parametrize("invalid", ["stale", "liquidity"])
+def test_invalid_quotes_cannot_arm_or_exit_a_step_trail(step_trail_bot, invalid):
+    bot = step_trail_bot
+    entry = bot.position["entry_price"]
+    bot.client.quote_data.return_value = {
+        "status": "success",
+        "data": quote(
+            NOW - timedelta(seconds=31) if invalid == "stale" else NOW,
+            bid=entry + 35, ask=entry + 36,
+            quantity=129 if invalid == "liquidity" else 130,
+        ),
+    }
+    with pytest.raises(ValueError):
+        bot.maybe_exit()
+    assert bot.position["step_trail"] == {"peak_bid": None, "stop_price": None}
+    set_exit_bid(bot, 35)
+    bot.maybe_exit()
+    saved = dict(bot.position["step_trail"])
+    bot.client.quote_data.return_value = {
+        "status": "success", "data": quote(
+            NOW - timedelta(seconds=31), bid=entry + 20, ask=entry + 21, quantity=130,
+        ),
+    }
+    with pytest.raises(paper_live.QuoteRejection):
+        bot.maybe_exit()
+    assert bot.position["step_trail"] == saved
+    assert not bot.report["closed_trades"]
+
+
+@pytest.mark.parametrize(("current", "force", "reason"), [
+    (NOW + timedelta(minutes=30), None, "MAX_HOLD"),
+    (NOW.replace(hour=15, minute=0), None, "DAILY_CUTOFF"),
+    (NOW, "SESSION_END", "SESSION_END"),
+])
+def test_step_trail_preserves_time_and_forced_exit_priority(
+    step_trail_bot, monkeypatch, current, force, reason
+):
+    bot = step_trail_bot
+    set_exit_bid(bot, 35)
+    bot.maybe_exit()
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    set_exit_bid(bot, 25, current)
+    bot.maybe_exit(force)
+    assert bot.position is None
+    assert bot.report["closed_trades"][0]["exit_reason"] == reason
+
+
+def test_step_trail_resume_keeps_floor_even_when_disabled(step_trail_bot, monkeypatch):
+    bot = step_trail_bot
+    set_exit_bid(bot, 35)
+    bot.maybe_exit()
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", False)
+    resumed = PaperLive(
+        bot.client, bot.master, bot.future, bot.report_path,
+        json.loads(bot.report_path.read_text()),
+    )
+    saved = dict(resumed.position["step_trail"])
+    set_exit_bid(resumed, 38)
+    resumed.maybe_exit()
+    assert resumed.position["step_trail"] == saved
+    set_exit_bid(resumed, 29)
+    resumed.maybe_exit()
+    assert resumed.position is None
+    assert resumed.report["closed_trades"][0]["exit_reason"] == "TRAILING_STOP"
+
+
+def test_legacy_open_position_starts_trail_from_next_verified_bid(step_trail_bot):
+    bot = step_trail_bot
+    del bot.position["step_trail"]
+    bot.persist()
+    resumed = PaperLive(
+        bot.client, bot.master, bot.future, bot.report_path,
+        json.loads(bot.report_path.read_text()),
+    )
+    set_exit_bid(resumed, 24)
+    resumed.maybe_exit()
+    assert resumed.position["step_trail"]["stop_price"] is None
+    set_exit_bid(resumed, 25)
+    resumed.maybe_exit()
+    assert resumed.position["step_trail"]["stop_price"] == resumed.position["entry_price"] + 20
+
+
+def test_legacy_trailing_stop_state_migrates_without_losing_floor(
+    tmp_path, monkeypatch
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    bot.position.pop("step_trail")
+    bot.position.update({
+        "trailing_peak_price": 136,
+        "trailing_stop_price": 131,
+        "trailing_step_count": 2,
+    })
+    bot.persist()
+
+    resumed = PaperLive(
+        bot.client,
+        bot.master,
+        bot.future,
+        bot.report_path,
+        json.loads(bot.report_path.read_text()),
+    )
+    assert resumed.position["step_trail"] == {"peak_bid": 136, "stop_price": 131}
+    assert "trailing_peak_price" not in resumed.position
+    assert "trailing_stop_price" not in resumed.position
+
+    resumed.quote = Mock(return_value=(131, 132, NOW))
+    resumed.maybe_exit()
+    assert resumed.report["closed_trades"][-1]["exit_reason"] == "TRAILING_STOP"
+    assert resumed.report["closed_trades"][-1]["exit_price"] == 131
+
+
+def test_invalid_persisted_trail_fails_closed(step_trail_bot):
+    bot = step_trail_bot
+    report = json.loads(bot.report_path.read_text())
+    report["open_position"]["step_trail"] = {"peak_bid": None, "stop_price": 121}
+    with pytest.raises(ValueError, match="observed peak"):
+        PaperLive(bot.client, bot.master, bot.future, bot.report_path, report)
 
 
 def test_transition_gate_blocks_continued_state_and_allows_fresh_signal(tmp_path, monkeypatch):
@@ -691,27 +964,24 @@ def test_banknifty_trail_arms_and_steps_from_option_bid_without_downward_ratchet
     bot.quote = Mock(return_value=(125.99, 126.99, NOW))
     bot.maybe_exit()
     assert bot.position is position
-    assert "trailing_stop_price" not in position
+    assert position["step_trail"]["stop_price"] is None
 
     bot.quote.return_value = (126, 127, NOW)
     bot.maybe_exit()
-    assert position["trailing_stop_price"] == pytest.approx(121)
-    assert position["trailing_step_count"] == 0
+    assert position["step_trail"]["stop_price"] == pytest.approx(121)
 
     bot.quote.return_value = (131, 132, NOW)
     bot.maybe_exit()
-    assert position["trailing_stop_price"] == pytest.approx(126)
-    assert position["trailing_step_count"] == 1
+    assert position["step_trail"]["stop_price"] == pytest.approx(126)
 
     bot.quote.return_value = (136, 137, NOW)
     bot.maybe_exit()
-    assert position["trailing_stop_price"] == pytest.approx(131)
-    assert position["trailing_step_count"] == 2
+    assert position["step_trail"]["stop_price"] == pytest.approx(131)
 
     bot.quote.return_value = (133, 134, NOW)
     bot.maybe_exit()
     assert bot.position is position
-    assert position["trailing_stop_price"] == pytest.approx(131)
+    assert position["step_trail"]["stop_price"] == pytest.approx(131)
 
     saved_report = json.loads(bot.report_path.read_text(encoding="utf-8"))
     resumed = PaperLive(
@@ -719,7 +989,7 @@ def test_banknifty_trail_arms_and_steps_from_option_bid_without_downward_ratchet
     )
     resumed.quote = Mock(return_value=(132, 133, NOW))
     resumed.maybe_exit()
-    assert resumed.position["trailing_stop_price"] == pytest.approx(131)
+    assert resumed.position["step_trail"]["stop_price"] == pytest.approx(131)
 
     resumed.quote.return_value = (131, 132, NOW)
     resumed.maybe_exit()
@@ -729,47 +999,31 @@ def test_banknifty_trail_arms_and_steps_from_option_bid_without_downward_ratchet
     assert resumed.position is None
 
     events = [
-        record.message.split(" ", 1)[0]
+        json.loads(record.message.split("PAPER_STEP_TRAIL ", 1)[1])
         for record in caplog.records
-        if record.message.startswith("PAPER_TRAIL_")
+        if "PAPER_STEP_TRAIL " in record.message
     ]
-    assert events == [
-        "PAPER_TRAIL_ARMED",
-        "PAPER_TRAIL_STEP_UP",
-        "PAPER_TRAIL_STEP_UP",
-        "PAPER_TRAIL_EXIT",
+    assert [event["reason"] for event in events] == [
+        "TRAIL_ARMED",
+        "TRAIL_STEPPED",
+        "TRAIL_STEPPED",
+        "TRAILING_STOP",
     ]
-    trail_contexts = {
-        record.message.split(" ", 1)[0]: json.loads(record.message.split(" ", 1)[1])
-        for record in caplog.records
-        if record.message.startswith("PAPER_TRAIL_ARMED ")
-    }
-    arm_context = trail_contexts["PAPER_TRAIL_ARMED"]
-    assert arm_context["trigger_price"] == 126
-    assert arm_context["trailing_stop_price"] == 121
-    step_contexts = [
-        json.loads(record.message.split(" ", 1)[1])
-        for record in caplog.records
-        if record.message.startswith("PAPER_TRAIL_STEP_UP ")
-    ]
-    assert [context["threshold_points"] for context in step_contexts] == [30, 35]
-    assert [context["trailing_stop_price"] for context in step_contexts] == [126, 131]
-    exit_record = next(
-        record for record in caplog.records
-        if record.message.startswith("PAPER_TRAIL_EXIT ")
-    )
-    context = json.loads(exit_record.message.split(" ", 1)[1])
-    assert context["entry_price"] == 101
-    assert context["peak_price"] == 136
-    assert context["trigger_price"] == 131
-    assert context["trailing_stop_price"] == 131
-    assert context["observed_bid"] == 131
-    assert context["exit_price"] == 131
-    assert context["exit_points"] == 30
-    assert context["quantity"] == 130
-    assert context["lot_size"] == 65
-    assert context["lots"] == 2
-    assert context["timestamp"]
+    arm_context, step_context = events[0], events[1]
+    assert arm_context["trigger_bid"] == 126
+    assert arm_context["trailed_stop_price"] == 121
+    assert step_context["threshold_points"] == 30
+    exit_context = events[-1]
+    assert exit_context["entry_price"] == 101
+    assert exit_context["peak_bid"] == 136
+    assert exit_context["trigger_bid"] == 131
+    assert exit_context["trailed_stop_price"] == 131
+    assert exit_context["exit_price"] == 131
+    assert exit_context["exit_points"] == 30
+    assert exit_context["quantity"] == 130
+    assert exit_context["lot_size"] == 65
+    assert exit_context["lots"] == 2
+    assert exit_context["timestamp"]
     assert resumed.report["live_orders_enabled"] is False
     bot.client.place_order.assert_not_called()
     resumed.client.place_order.assert_not_called()
@@ -782,16 +1036,15 @@ def test_banknifty_trail_catches_up_when_bid_skips_multiple_steps(
     bot.quote = Mock(return_value=(136, 137, NOW))
     bot.maybe_exit()
 
-    assert bot.position["trailing_stop_price"] == pytest.approx(131)
+    assert bot.position["step_trail"]["stop_price"] == pytest.approx(131)
     events = [
-        record.message.split(" ", 1)[0]
-        for record in caplog.records
-        if record.message.startswith("PAPER_TRAIL_")
+        json.loads(record.message.split("PAPER_STEP_TRAIL ", 1)[1])["reason"]
+        for record in caplog.records if "PAPER_STEP_TRAIL " in record.message
     ]
     assert events == [
-        "PAPER_TRAIL_ARMED",
-        "PAPER_TRAIL_STEP_UP",
-        "PAPER_TRAIL_STEP_UP",
+        "TRAIL_ARMED",
+        "TRAIL_STEPPED",
+        "TRAIL_STEPPED",
     ]
     bot.client.place_order.assert_not_called()
 
@@ -865,7 +1118,7 @@ def test_trail_off_or_non_banknifty_preserves_initial_stop(
     monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
     monkeypatch.setattr(paper_live, "TARGET_POINTS", 40.0)
     monkeypatch.setattr(
-        paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", trail_enabled
+        paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", trail_enabled
     )
     bot = make_entry_bot(tmp_path)
     bot.maybe_enter(LONG_SIGNAL, NOW)
@@ -875,7 +1128,7 @@ def test_trail_off_or_non_banknifty_preserves_initial_stop(
 
     assert bot.position is not None
     assert bot.position["stop_loss"] == initial_stop
-    assert "trailing_stop_price" not in bot.position
+    assert bot.position["step_trail"]["stop_price"] is None
     assert bot.report["live_orders_enabled"] is False
     bot.client.place_order.assert_not_called()
 
@@ -884,9 +1137,9 @@ def test_disabling_trail_preserves_an_already_armed_floor(tmp_path, monkeypatch)
     bot = make_open_banknifty_position(tmp_path, monkeypatch)
     bot.quote = Mock(return_value=(126, 127, NOW))
     bot.maybe_exit()
-    assert bot.position["trailing_stop_price"] == pytest.approx(121)
+    assert bot.position["step_trail"]["stop_price"] == pytest.approx(121)
 
-    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", False)
     bot.quote.return_value = (121, 122, NOW)
     bot.maybe_exit()
 
