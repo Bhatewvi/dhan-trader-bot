@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime, time as clock_time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -35,6 +36,7 @@ from config import (
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
+    PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
@@ -655,6 +657,20 @@ class PaperLive:
         self.last_candle = pd.Timestamp(saved_candle) if saved_candle else None
         self.entry_deadline = entry_deadline
         self.position = self.report["open_position"]
+        if self.position is not None and "step_trail" in self.position:
+            trail = self.position["step_trail"]
+            if not isinstance(trail, dict) or not {"peak_bid", "stop_price"} <= trail.keys():
+                raise ValueError("Invalid saved paper step-trail state")
+            for value in (trail["peak_bid"], trail["stop_price"]):
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0
+                ):
+                    raise ValueError("Invalid saved paper step-trail price")
+            if trail["stop_price"] is not None and (
+                trail["peak_bid"] is None or trail["stop_price"] > trail["peak_bid"]
+            ):
+                raise ValueError("Saved paper step-trail stop exceeds its observed peak")
         self.report["owner_pid"] = os.getpid()
         self.report["status"] = "RUNNING"
         self.persist()
@@ -837,12 +853,55 @@ class PaperLive:
                 "futures_atr": atr,
                 "stop_points": round(stop_points, 4),
                 "target_points": round(target_points, 4),
+                "step_trail_enabled": PAPER_LIVE_STEP_TRAIL_ENABLED,
             },
+            "step_trail": {"peak_bid": None, "stop_price": None},
             "stop_loss": max(0.05, ask - stop_points),
             "target": ask + target_points,
         }
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
+
+    def log_step_trail(self, position, reason, bid, now, exit_price=None):
+        logger.info(
+            "PAPER_STEP_TRAIL %s",
+            json.dumps({
+                "reason": reason, "timestamp": now.isoformat(),
+                "security_id": position["security_id"],
+                "side": position.get("side"), "quantity": position["quantity"],
+                "entry_price": position["entry_price"],
+                "peak_bid": position["step_trail"]["peak_bid"],
+                "trigger_bid": bid,
+                "trailed_stop_price": position["step_trail"]["stop_price"],
+                "exit_price": exit_price,
+                "points": float(Decimal(str(bid)) - Decimal(str(position["entry_price"]))),
+            }, separators=(",", ":"), allow_nan=False),
+        )
+
+    def update_step_trail(self, bid, now):
+        if not PAPER_LIVE_STEP_TRAIL_ENABLED:
+            return
+        position = self.position
+        trail = position.setdefault("step_trail", {"peak_bid": None, "stop_price": None})
+        previous_peak = trail["peak_bid"]
+        peak = bid if previous_peak is None else max(previous_peak, bid)
+        trail["peak_bid"] = peak
+        entry = Decimal(str(position["entry_price"]))
+        gain = Decimal(str(peak)) - entry
+        event = None
+        if gain >= Decimal("25"):
+            steps = (gain - Decimal("25")) // Decimal("5")
+            floor = max(
+                float(entry + Decimal("20") + steps * Decimal("5")),
+                position["stop_loss"],
+            )
+            if trail["stop_price"] is None or floor > trail["stop_price"]:
+                event = "TRAIL_ARMED" if trail["stop_price"] is None else "TRAIL_STEPPED"
+                trail["stop_price"] = floor
+        if peak != previous_peak or event is not None:
+            self.persist()
+        if event is not None:
+            self.log_step_trail(position, event, bid, now)
 
     def maybe_exit(self, force_reason=None):
         if not self.position:
@@ -863,6 +922,11 @@ class PaperLive:
         if not reason and held >= timedelta(minutes=MAX_POSITION_HOLD_MINUTES):
             reason = "MAX_HOLD"
         if not reason:
+            self.update_step_trail(bid, now)
+            trail_stop = position.get("step_trail", {}).get("stop_price")
+            if trail_stop is not None and bid <= trail_stop:
+                reason = "TRAILING_STOP"
+        if not reason:
             return
         pnl = round((bid - position["entry_price"]) * position["quantity"], 2)
         trade = {
@@ -877,6 +941,8 @@ class PaperLive:
         )
         self.position = None
         self.persist()
+        if reason == "TRAILING_STOP":
+            self.log_step_trail(position, reason, bid, now, exit_price=bid)
         print(f"PAPER exit: {reason}, bid {bid:.2f}, gross P&L {pnl:+.2f}", flush=True)
 
     def candles(self, now):

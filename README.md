@@ -213,6 +213,38 @@ New trades record the observed best bid, best ask, spread and local quote
 observation time and entry-filter settings; these are not exchange depth-update
 timestamps.
 
+### PAPER LIVE DATA step trail
+
+`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium step
+trail only in menu 6/7. Before a verified full-quantity executable sell bid
+reaches entry +25 points, the initial stop is unchanged. At +25, the trailing
+floor arms at entry +20; at +30 it rises to +25; at +35 it rises to +30.
+Higher observed peaks ratchet in whole 5-point steps, never downward. The
+existing target (normally +40), initial stop (normally -20), 30-minute hold,
+15:00 IST cutoff, quantity, and all quote-validity/depth checks remain in force.
+No new market-data requests or scaling into positions are added.
+
+The cutoff/forced exit, initial stop, target, and max-hold checks retain their
+existing priority; otherwise a bid at/below the active floor exits with reason
+`TRAILING_STOP`. A jump straight to the target exits as `TARGET`, not as a trail
+step. A gap through the floor exits at the verified executable bid, **not** at
+a fabricated floor price. Quote sampling/request latency can miss intratick
+peaks and delay exits; no locked-in profit or exact fill is guaranteed.
+
+Peak bid and floor are saved in the position's `step_trail` and survive resume.
+Legacy open positions without trail history begin tracking at the next valid
+quote; no historical peak is assumed. Set `PAPER_LIVE_STEP_TRAIL_ENABLED=false`
+to stop new arming/ratcheting. Any already-persisted floor remains enforceable
+so disabling the feature cannot loosen an existing stop. The unrelated main
+bot's `TRAILING_STOP_ENABLED` setting is not used by this rule.
+
+`PAPER_STEP_TRAIL` JSON events log `TRAIL_ARMED`, `TRAIL_STEPPED`, and
+`TRAILING_STOP`, with security ID, side, quantity, IST timestamp, entry price,
+observed peak bid, trigger bid, floor, and current gain in option points.
+`exit_price` is null for arm/step events and the actual simulated bid fill
+for trail exits. Closed trades retain that state and `net_pnl=null`; fees
+are still not modeled.
+
 LTT and spread rejections produce `PAPER_QUOTE_REJECTED` JSON warnings in the
 console and application log (`logs/trading.log` by default, overridable with
 `LOG_FILE`). Records include the security ID, order/option side and strike
