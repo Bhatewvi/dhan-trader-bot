@@ -152,8 +152,16 @@ This separate paper-only runner uses completed NIFTY futures candles for
 EMA/RSI and candle-derived session VWAP, and simulates NIFTY option
 entries and exits using the displayed ask and bid depth. It never submits
 broker orders. It requires a Dhan data subscription and valid credentials, and
-runs until the configured trading end time; use `--duration-minutes 5` for a
-bounded run. The futures-based strategy is different from the index strategy.
+runs until **15:00 IST every trading day**, or the configured trading end time
+if earlier; use `--duration-minutes 5` for a bounded run. New entries are blocked
+at and after 15:00, including when a quote request crosses the cutoff. At cutoff,
+any open simulated position is force-exited using a verified sell-side quote
+and recorded as `DAILY_CUTOFF`. Unavailable/stale quotes or insufficient depth
+leave the position explicitly unpriced, never falsely closed. Request latency
+can delay the exit; the system cannot guarantee an execution exactly at 15:00
+or retroactively close a position. This hard cutoff applies only to PAPER LIVE
+DATA (menu 6/7), not mock PAPER or LIVE.
+The futures-based strategy is different from the index strategy.
 It rejects incomplete session history, stale last-trade timestamps, and
 insufficient displayed liquidity.
 
@@ -170,7 +178,8 @@ profitability is unknown. A position that cannot be priced at shutdown remains
 open in the report rather than being assigned a fabricated exit. Resume such a
 same-day session by starting the runner again. It restores the day's report,
 open position, and realized loss limit. It waits until 09:15 IST if started
-before the open, and rejects weekends or starts after the configured close.
+before the open, and rejects weekends or starts at/after the earlier of
+15:00 IST and the configured close.
 The runner does not know the exchange holiday calendar: missing or stale data
 blocks entries. An OS lock prevents concurrent new runners. On Windows, the
 runner also checks for older paper processes before recovering their reports;
@@ -264,7 +273,7 @@ python main.py --test-connection
 ### Windows launcher
 
 Run `run_trader.bat` and select **6. PAPER LIVE DATA** for the Dhan-data
-simulation. The default close is 15:30 IST (`TRADING_END_TIME`); keep the
+simulation. Its hard cutoff is 15:00 IST (or `TRADING_END_TIME` if earlier); keep the
 window open and the computer awake. Other menu choices run the original mock
 paper flow, paper wind-down, live mode, API connection test, or test suite.
 
@@ -298,6 +307,15 @@ and recovered; an interrupted update may not have reached the report. Restart
 refuses to stop runners whose absolute script path cannot be verified, including
 older relative-path invocations. Stop those with Ctrl+C in their own window.
 It does not delete reports or enable live orders.
+
+Paper-live market-data errors include the request category (`data`, `chain`,
+or `quote`), HTTP status when available, and a validated broker error code.
+Empty/non-JSON responses are rejected, never used as prices. Temporary
+HTTP 408/429/5xx failures and malformed successful responses get at most three
+attempts with backoff; HTTP 401/403 errors identify token/access checks instead
+of being retried within the request. Response bodies and credentials are not
+printed. Persistent broker or network failures still require restoring access;
+the runner does not substitute mock prices or relax execution checks.
 
 ### Runtime modes via `.env`
 

@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import requests
 
 from paper_live import (
     IST, PaperLive, completed_candles, executable_quote, existing_session,
@@ -24,6 +25,70 @@ from utils import calculate_atm_strike, get_strike_range
 
 
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
+
+
+@pytest.fixture(autouse=True)
+def paper_clock(monkeypatch):
+    class SessionDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_live, "datetime", SessionDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", SessionDatetime)
+
+
+@pytest.mark.parametrize(("status", "body", "error_type", "detail"), [
+    (502, b"<html>private upstream response</html>",
+     paper_live.DhanTransientDataError, "HTTP 502"),
+    (429, b"", paper_live.DhanRateLimitError, "HTTP 429"),
+    (200, b"", paper_live.DhanTransientDataError, "NON_JSON_RESPONSE"),
+    (200, b"[]", paper_live.DhanTransientDataError, "INVALID_RESPONSE"),
+    (401, b'{"errorCode":"DH-901","errorMessage":"private token"}',
+     RuntimeError, "token validity"),
+    (403, b"<html>private response</html>", RuntimeError, "access permissions"),
+])
+def test_http_failures_preserve_safe_diagnostics(status, body, error_type, detail, caplog):
+    transport = paper_live.PaperMarketDataHTTP("test-client", "test-token")
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    result = transport._parse_response(response)
+    with pytest.raises(error_type, match=detail) as caught:
+        paper_live.response_data(result)
+    assert "private" not in str(caught.value)
+    assert "Expecting value" not in caplog.text
+
+
+def test_http_success_preserves_sdk_payload_shape():
+    transport = paper_live.PaperMarketDataHTTP("test-client", "test-token")
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"data":{"NSE_FNO":{"123":{"last_price":100}}}}'
+    assert paper_live.response_data(transport._parse_response(response)) == {
+        "data": {"NSE_FNO": {"123": {"last_price": 100}}}
+    }
+
+
+def test_temporary_market_data_failure_retries_but_access_failure_does_not(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    unavailable = {"status": "failure", "http_status": 503}
+    method = Mock(side_effect=[unavailable, {"status": "success", "data": {}}])
+    assert bot.request_data("data", method) == {}
+    assert method.call_count == 2
+    method = Mock(return_value=unavailable)
+    with pytest.raises(paper_live.DhanTransientDataError, match="data request:.*HTTP 503"):
+        bot.request_data("data", method)
+    assert method.call_count == 3
+    method = Mock(return_value={"status": "failure", "http_status": 403})
+    with pytest.raises(RuntimeError, match="quote request:.*HTTP 403"):
+        bot.request_data("quote", method)
+    assert method.call_count == 1
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
 
 
 @pytest.fixture(autouse=True)
@@ -610,11 +675,148 @@ def test_session_window_waits_before_open_and_rejects_weekend_or_after_close(mon
     before_open = NOW.replace(hour=8)
     start, end = session_window(before_open)
     assert start.hour == 9 and start.minute == 15
-    assert end.hour == 15 and end.minute == 30
+    assert end.hour == 15 and end.minute == 0
     with pytest.raises(RuntimeError, match="weekday"):
         session_window(NOW.replace(day=29))
     with pytest.raises(RuntimeError, match="close"):
-        session_window(NOW.replace(hour=15, minute=30))
+        session_window(NOW.replace(hour=15, minute=0))
+
+
+def test_paper_cutoff_keeps_an_earlier_configured_close(monkeypatch):
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "14:45")
+    _, end = session_window(NOW)
+    assert end == NOW.replace(hour=14, minute=45)
+
+
+@pytest.mark.parametrize(("moment", "can_enter"), [
+    (clock_time(14, 59, 59), True),
+    (clock_time(15, 0), False),
+    (clock_time(15, 0, 1), False),
+])
+def test_hard_cutoff_blocks_entries_even_with_later_configured_window(
+    tmp_path, monkeypatch, moment, can_enter
+):
+    current = datetime.combine(NOW.date(), moment, tzinfo=IST)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", clock_time(15, 30))
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, current)
+    assert (bot.position is not None) == can_enter
+    if not can_enter:
+        bot.client.expiry_list.assert_not_called()
+        bot.client.quote_data.assert_not_called()
+    bot.client.place_order.assert_not_called()
+
+
+def test_quote_crossing_hard_cutoff_cannot_create_an_entry(tmp_path, monkeypatch):
+    current = [NOW.replace(hour=14, minute=59, second=59)]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0]
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    bot = make_entry_bot(tmp_path)
+
+    def delayed_quote(*args, **kwargs):
+        current[0] += timedelta(seconds=1)
+        return 100, 101, current[0]
+
+    bot.quote = Mock(side_effect=delayed_quote)
+    bot.maybe_enter(LONG_SIGNAL, current[0])
+    bot.quote.assert_called_once()
+    assert bot.position is None
+    assert json.loads(bot.report_path.read_text())["open_position"] is None
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_cutoff_forces_exit_but_never_fabricates_an_unpriced_fill(
+    tmp_path, monkeypatch, stale
+):
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    current = NOW.replace(hour=15, minute=0)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    bot.position["entry_time"] = (current - timedelta(seconds=1)).isoformat()
+    observed = current - timedelta(seconds=31) if stale else current
+    bot.client.quote_data.return_value = {
+        "status": "success", "data": quote(observed, quantity=130),
+    }
+    if stale:
+        with pytest.raises(paper_live.QuoteRejection, match="stale"):
+            bot.maybe_exit()
+        assert bot.position is not None
+        assert not bot.report["closed_trades"]
+    else:
+        bot.maybe_exit()
+        assert bot.position is None
+        assert bot.report["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
+        assert json.loads(bot.report_path.read_text())["open_position"] is None
+    bot.client.place_order.assert_not_called()
+
+
+def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
+    tmp_path, monkeypatch
+):
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    clock = [NOW.replace(hour=14, minute=59, second=59)]
+    bot.position["entry_time"] = clock[0].isoformat()
+    bot.quote = Mock(side_effect=lambda *args, **kwargs: (100, 101, clock[0]))
+    bot.candles = Mock()
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    def sleep(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "token"
+    factory = Mock(return_value=bot)
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "verify_profile", lambda *_: {"dhanClientId": "client"})
+    monkeypatch.setattr(paper_live, "load_master", lambda: None)
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "dhanhq", Mock())
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", factory)
+    monkeypatch.setattr(paper_live.time, "sleep", sleep)
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "60"])
+    paper_live.main()
+
+    cutoff = NOW.replace(hour=15, minute=0)
+    assert clock[0] == cutoff
+    assert factory.call_args.kwargs["entry_deadline"] == cutoff
+    bot.candles.assert_called_once_with(cutoff - timedelta(seconds=1))
+    saved = json.loads(bot.report_path.read_text())
+    assert saved["open_position"] is None
+    assert saved["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
+    assert saved["status"] == "FINISHED"
+    bot.client.place_order.assert_not_called()
 
 
 def test_report_directories_are_separate_per_index(tmp_path):

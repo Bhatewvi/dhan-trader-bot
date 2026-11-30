@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 from dhanhq import dhanhq
+from dhanhq.dhan_http import DhanHTTP
 
 from auth import TransientAuthError, verify_profile
 from config import (
@@ -49,6 +50,7 @@ IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
+PAPER_DAILY_CUTOFF = clock_time(15, 0)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
 
@@ -262,10 +264,14 @@ def existing_session(directory, today, requested=None):
 
 
 def session_window(now):
-    end = datetime.combine(now.date(), clock_time.fromisoformat(TRADING_END_TIME), tzinfo=IST)
+    close = min(clock_time.fromisoformat(TRADING_END_TIME), PAPER_DAILY_CUTOFF)
+    end = datetime.combine(now.date(), close, tzinfo=IST)
     start = datetime.combine(now.date(), START, tzinfo=IST)
     if now.weekday() > 4 or now >= end or end <= start:
-        raise RuntimeError("No current weekday trading session; start before the configured close")
+        raise RuntimeError(
+            "No current weekday trading session; start before the configured close "
+            "(PAPER LIVE DATA stops no later than 15:00 IST)"
+        )
     return start, end
 
 
@@ -309,19 +315,61 @@ def option_lot_size(master, security_id):
     return int(lot)
 
 
-class DhanRateLimitError(RuntimeError):
+class DhanTransientDataError(RuntimeError):
     pass
+
+
+class DhanRateLimitError(DhanTransientDataError):
+    pass
+
+
+class PaperMarketDataHTTP(DhanHTTP):
+    def _parse_response(self, response):
+        # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
+        try:
+            payload = response.json()
+        except ValueError:
+            return {
+                "status": "failure",
+                "http_status": response.status_code,
+                "remarks": {"error_code": "NON_JSON_RESPONSE"},
+            }
+        if not isinstance(payload, dict):
+            return {
+                "status": "failure",
+                "http_status": response.status_code,
+                "remarks": {"error_code": "INVALID_RESPONSE"},
+            }
+        result = super()._parse_response(response)
+        result["http_status"] = response.status_code
+        return result
 
 
 def response_data(response):
     if not isinstance(response, dict) or response.get("status") != "success":
+        status = response.get("http_status") if isinstance(response, dict) else None
+        code = None
         if isinstance(response, dict) and isinstance(response.get("remarks"), dict):
-            code = response["remarks"].get("error_code")
-            if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", code):
-                if code.upper() == "RL001":
-                    raise DhanRateLimitError("Dhan market data rate limit exceeded (RL001)")
-                raise RuntimeError(f"Dhan market data request failed ({code})")
-        raise RuntimeError("Dhan market data request failed")
+            candidate = response["remarks"].get("error_code")
+            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", candidate):
+                code = candidate.upper()
+        message = "Dhan market data request failed"
+        if isinstance(status, int):
+            message += f" (HTTP {status})"
+        if code:
+            message += f" ({code})"
+        if status == 429 or code == "RL001":
+            raise DhanRateLimitError(message)
+        if status in (401, 403):
+            raise RuntimeError(
+                message + "; check Dhan token validity and market-data access permissions"
+            )
+        if isinstance(status, int) and (
+            status == 408 or 500 <= status <= 599
+            or (200 <= status <= 299 and code in ("NON_JSON_RESPONSE", "INVALID_RESPONSE"))
+        ):
+            raise DhanTransientDataError(message)
+        raise RuntimeError(message)
     data = response.get("data")
     if not isinstance(data, dict):
         raise RuntimeError("Malformed Dhan market data response")
@@ -638,12 +686,14 @@ class PaperLive:
                 self._request_times[key] = now
             try:
                 return response_data(method(*args, **kwargs))
-            except DhanRateLimitError:
+            except DhanTransientDataError as error:
                 if attempt == 2:
-                    raise
+                    raise type(error)(f"{kind} request: {error}") from error
                 delay = 2 ** (attempt + 1)
-                print(f"Dhan rate limited; retrying in {delay} seconds", flush=True)
+                print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
+            except RuntimeError as error:
+                raise RuntimeError(f"{kind} request: {error}") from error
 
     def log_quote_rejection(self, error, option_side=None, strike=None):
         key = (error.context["security_id"], error.context["order_side"], error.reason)
@@ -678,7 +728,8 @@ class PaperLive:
     def entry_window_open(self, now):
         current = now.astimezone(IST).time()
         return (
-            (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
+            current < PAPER_DAILY_CUTOFF
+            and (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
         )
 
@@ -804,7 +855,7 @@ class PaperLive:
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
-        reason = force_reason
+        reason = "DAILY_CUTOFF" if now.time() >= PAPER_DAILY_CUTOFF else force_reason
         if not reason and bid <= position["stop_loss"]:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
@@ -854,7 +905,7 @@ class PaperLive:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration-minutes", type=int, default=0,
-                        help="Stop after this many minutes; 0 means market close")
+                        help="Stop after this many minutes, no later than 15:00 IST")
     parser.add_argument("--resume", type=Path,
                         help="Resume a same-day report with an unpriced open paper position")
     parser.add_argument("--restart", action="store_true",
@@ -908,8 +959,12 @@ def main():
         report_path = report_path or REPORT_DIR / f"paper_live_{now:%Y%m%d_%H%M%S}.json"
         if resume_report is not None:
             print(f"Recovering prior paper session from {report_path}", flush=True)
+        client = dhanhq(context)
+        client.dhan_http = PaperMarketDataHTTP(
+            context.get_client_id(), context.get_access_token()
+        )
         bot = PaperLive(
-            dhanhq(context), master, future, report_path, resume_report,
+            client, master, future, report_path, resume_report,
             entry_deadline=deadline,
         )
         next_candle_check = 0.0
