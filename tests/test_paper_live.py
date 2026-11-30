@@ -3,7 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,6 +15,7 @@ from paper_live import (
     select_future, session_lock, session_window,
 )
 import paper_live
+import config
 
 
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
@@ -82,6 +83,138 @@ def test_exit_requires_only_sell_side_depth_for_full_quantity():
         executable_quote(payload, "123", 60, NOW, "buy")
 
 
+def test_spread_filter_applies_to_entries_not_protective_exits(monkeypatch):
+    payload = quote(NOW, bid=100, ask=101)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 99)
+    with pytest.raises(ValueError, match="spread"):
+        executable_quote(payload, "123", 60, NOW, "buy")
+    assert executable_quote(payload, "123", 60, NOW, "sell")[0] == 100
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 100)
+    assert executable_quote(payload, "123", 60, NOW, "buy")[1] == 101
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    assert executable_quote(payload, "123", 60, NOW, "buy")[1] == 101
+
+
+@pytest.mark.parametrize(("name", "value", "integer"), [
+    ("PAPER_LIVE_STOP_COOLDOWN_SECONDS", "-1", True),
+    ("PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", "1.5", True),
+    ("PAPER_LIVE_MAX_SPREAD_BPS", "nan", False),
+])
+def test_new_numeric_settings_reject_invalid_values(monkeypatch, name, value, integer):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        config._paper_nonnegative(name, integer)
+
+
+@pytest.mark.parametrize("value", ["9:30", "24:00", "09:30:01"])
+def test_entry_time_setting_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("PAPER_LIVE_ENTRY_START_TIME", value)
+    with pytest.raises(ValueError, match="PAPER_LIVE_ENTRY_START_TIME"):
+        config._paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
+
+
+def test_entry_window_is_start_inclusive_and_end_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", clock_time(9, 45))
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", clock_time(15, 0))
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    assert not bot.entry_window_open(NOW)
+    assert bot.entry_window_open(NOW.replace(hour=9, minute=45))
+    assert not bot.entry_window_open(NOW.replace(hour=15, minute=0))
+    monkeypatch.setattr(bot, "entry_window_open", lambda now: False)
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    bot.client.expiry_list.assert_not_called()
+
+
+def test_entry_window_is_rechecked_after_quote(tmp_path, monkeypatch):
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.request_data = Mock(side_effect=[
+        {"data": ["2099-12-29"]},
+        {"data": {"last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}}}},
+    ])
+    bot.quote = Mock(return_value=(100, 101, datetime.now(IST)))
+    bot.entry_window_open = Mock(side_effect=[True, False])
+    monkeypatch.setattr(paper_live, "option_lot_size", lambda master, security_id: 30)
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    assert bot.position is None
+
+
+def test_loss_cap_and_contract_cooldown_survive_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 2)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 60)
+    path = tmp_path / "report.json"
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", path)
+    bot.report["closed_trades"] = [
+        {"security_id": "123", "gross_pnl": -25, "exit_reason": "STOP_LOSS",
+         "exit_time": (NOW - timedelta(seconds=30)).isoformat()},
+        {"security_id": "456", "gross_pnl": -10, "exit_reason": "STOP_LOSS",
+         "exit_time": (NOW - timedelta(seconds=10)).isoformat()},
+    ]
+    bot.persist()
+    resumed = PaperLive(Mock(), pd.DataFrame(), "2", path, json.loads(path.read_text()))
+    assert resumed.loss_limit_reached()
+    resumed.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    resumed.client.expiry_list.assert_not_called()
+    assert resumed.contract_cooling_down("123", NOW)
+    assert not resumed.contract_cooling_down("123", NOW + timedelta(seconds=30))
+    assert not resumed.contract_cooling_down("999", NOW)
+    resumed.report["closed_trades"].append({"gross_pnl": 1})
+    assert not resumed.loss_limit_reached()
+
+
+def test_stopped_contract_is_not_reentered_during_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 60)
+    client = Mock()
+    client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
+    client.option_chain.return_value = {"status": "success", "data": {"data": {
+        "last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}},
+    }}}
+    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.report["closed_trades"] = [{
+        "security_id": "123", "gross_pnl": -1, "exit_reason": "STOP_LOSS",
+        "exit_time": (datetime.now(IST) - timedelta(seconds=1)).isoformat(),
+    }]
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    assert bot.position is None
+    client.quote_data.assert_not_called()
+    client.place_order.assert_not_called()
+
+
+def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(paper_live.time, "sleep", lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds))
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    calls = []
+
+    def request():
+        calls.append(elapsed[0])
+        return {"status": "success", "data": {}}
+
+    bot.request_data("quote", request)
+    bot.request_data("quote", request)
+    assert calls == pytest.approx([0, 1.1])
+    calls.clear()
+    bot.request_data("chain", request)
+    bot.request_data("chain", request)
+    assert calls[1] - calls[0] == pytest.approx(3.1)
+    calls.clear()
+    bot.request_data("data", request)
+    bot.request_data("data", request)
+    assert calls[1] - calls[0] == pytest.approx(0.25)
+    limited = Mock(side_effect=[
+        {"status": "failure", "remarks": {"error_code": "RL001"}},
+        {"status": "success", "data": {}},
+    ])
+    before = elapsed[0]
+    assert bot.request_data("data", limited) == {}
+    assert limited.call_count == 2
+    assert elapsed[0] - before >= 2
+    limited = Mock(return_value={"status": "failure", "remarks": {"error_code": "RL001"}})
+    with pytest.raises(paper_live.DhanRateLimitError):
+        bot.request_data("data", limited)
+    assert limited.call_count == 3
+
+
 def test_future_selection_uses_nearest_unexpired_bank_nifty_contract():
     master = pd.DataFrame([
         {"SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
@@ -121,6 +254,10 @@ def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bi
     assert bot.position is None
     assert bot.report["closed_trades"][0]["gross_pnl"] == expected
     assert bot.report["closed_trades"][0]["net_pnl"] is None
+    assert bot.report["closed_trades"][0]["entry_quote"]["best_bid"] == 100
+    assert bot.report["closed_trades"][0]["entry_quote"]["best_ask"] == 101
+    assert bot.report["closed_trades"][0]["exit_quote"]["best_bid"] == exit_bid
+    assert bot.report["closed_trades"][0]["entry_controls"]["max_spread_bps"] == 0
     assert bot.report["live_orders_enabled"] is False
     assert report_path.exists()
     client.place_order.assert_not_called()
@@ -280,6 +417,26 @@ def test_lock_prevents_a_second_process(tmp_path):
         pass
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process verification")
+def test_restart_stops_verified_absolute_script_only(tmp_path):
+    directory = tmp_path / "paper runner"
+    directory.mkdir()
+    script = directory / "paper_live.py"
+    script.write_text("import time\ntime.sleep(12)\n", encoding="utf-8")
+    python = getattr(sys, "_base_executable", sys.executable)
+    runner = subprocess.Popen([python, "-u", str(script)])
+    paper_live.stop_paper_processes([runner.pid], script)
+    assert runner.wait(timeout=10) != 0
+
+    unrelated = subprocess.Popen([python, "-c", "import time; time.sleep(3)", str(script)])
+    try:
+        with pytest.raises(RuntimeError, match="Cannot verify"):
+            paper_live.stop_paper_processes([unrelated.pid], script)
+        assert unrelated.poll() is None
+    finally:
+        assert unrelated.wait(timeout=10) == 0
+
+
 def test_entry_is_blocked_after_session_deadline(tmp_path):
     bot = PaperLive(
         Mock(), pd.DataFrame(), "2", tmp_path / "report.json",
@@ -388,5 +545,34 @@ def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
         cwd=tmp_path, env=env, input="6\n\n", capture_output=True,
         text=True, timeout=20,
     )
-    assert "ARGS: -3.13 -u paper_live.py" in result.stdout
+    assert f'ARGS: -3.13 -u "{tmp_path}\\paper_live.py"' in result.stdout
     assert result.returncode == 7
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
+@pytest.mark.parametrize(("confirmation", "expected"), [("RESTART", True), ("no", False)])
+def test_batch_restart_requires_confirmation(tmp_path, confirmation, expected):
+    shutil.copyfile(Path(__file__).parents[1] / "run_trader.bat", tmp_path / "run_trader.bat")
+    (tmp_path / "py.cmd").write_text(
+        "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    process = subprocess.Popen(
+        [os.environ["COMSPEC"], "/d", "/c", "run_trader.bat"],
+        cwd=tmp_path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
+    )
+    process.stdin.write("7\n")
+    process.stdin.flush()
+    output = ""
+    while not output.endswith("Type RESTART to continue: "):
+        char = process.stdout.read(1)
+        assert char, output
+        output += char
+    process.stdin.write(f"{confirmation}\n")
+    process.stdin.flush()
+    process.stdin.close()
+    output += process.stdout.read()
+    assert ("--restart" in output.split("ARGS:")[-1]) is expected
+    assert process.wait(timeout=20) == (7 if expected else 0)

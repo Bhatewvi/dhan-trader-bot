@@ -25,9 +25,10 @@ echo 3. LIVE - blocked unless every live guard passes
 echo 4. Test Dhan API connection
 echo 5. Run full test suite
 echo 6. PAPER LIVE DATA - simulated options using Dhan data until 15:30 IST
+echo 7. Restart PAPER LIVE DATA - force-stop verified runners and resume
 echo.
 
-set /p choice="Select mode [1-6]: "
+set /p choice="Select mode [1-7]: "
 
 if "%choice%"=="1" goto paper
 if "%choice%"=="2" goto paper_end
@@ -35,6 +36,7 @@ if "%choice%"=="3" goto live
 if "%choice%"=="4" goto test_connection
 if "%choice%"=="5" goto tests
 if "%choice%"=="6" goto paper_live
+if "%choice%"=="7" goto restart_paper_live
 
 echo [ERROR] Invalid selection.
 pause
@@ -103,9 +105,27 @@ goto finish
 echo.
 echo [PAPER LIVE DATA] Simulated orders only. No real orders are placed.
 if "%PYTHON%"==".venv\Scripts\python.exe" (
-    "%PYTHON%" -u paper_live.py
+    "%PYTHON%" -u "%~dp0paper_live.py"
 ) else (
-    py -3.13 -u paper_live.py
+    py -3.13 -u "%~dp0paper_live.py"
+)
+goto finish
+
+:restart_paper_live
+echo.
+echo [WARNING] This forcibly stops verified paper runners and resumes the saved report.
+echo An open simulated position remains in the report for recovery.
+set "confirm="
+set /p confirm="Type RESTART to continue: "
+if /i not "%confirm%"=="RESTART" (
+    echo [SAFE] Paper restart cancelled.
+    pause
+    endlocal & exit /b 0
+)
+if "%PYTHON%"==".venv\Scripts\python.exe" (
+    "%PYTHON%" -u "%~dp0paper_live.py" --restart
+) else (
+    py -3.13 -u "%~dp0paper_live.py" --restart
 )
 goto finish
 

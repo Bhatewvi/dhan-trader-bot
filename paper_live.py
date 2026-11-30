@@ -24,6 +24,11 @@ from config import (
     MAX_DAILY_LOSS,
     MAX_POSITION_HOLD_MINUTES,
     NUM_LOTS,
+    PAPER_LIVE_ENTRY_END_TIME,
+    PAPER_LIVE_ENTRY_START_TIME,
+    PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
+    PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     STOP_LOSS_POINTS,
@@ -87,6 +92,80 @@ foreach ($process in $processes) {
             raise RuntimeError("Unable to verify all Python processes; recovery blocked")
         pids.append(int(line[4:]))
     return pids
+
+
+def stop_paper_processes(pids, script_path):
+    """Force-stop only verified Windows invocations of this absolute script path."""
+    if not pids:
+        return
+    if os.name != "nt":
+        raise RuntimeError("Automatic paper restart is available only on Windows")
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise RuntimeError("Unable to locate Windows PowerShell; restart blocked")
+    powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    path_literal = str(script_path.resolve()).replace("'", "''")
+    pid_list = ",".join(str(int(pid)) for pid in pids)
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$scriptPath = 'SCRIPT_PATH'
+$ids = @(PIDS)
+$targets = @()
+$pattern = '^\s*(?:"[^"]*[\\/](?:python\d*|py)\.exe"|[^\s"]*(?:python\d*|py)\.exe)\s+(?:-3(?:\.\d+)?\s+)?(?:-u\s+)?(?:"' +
+    [regex]::Escape($scriptPath) + '"|' + [regex]::Escape($scriptPath) + ')(?=$|\s)'
+foreach ($id in $ids) {
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
+    if (-not $p) { continue }
+    if (-not $p.CommandLine -or $p.CommandLine -notmatch $pattern) {
+        Write-Output "UNVERIFIED:$id"
+        exit 4
+    }
+    $targets += $p
+}
+foreach ($target in $targets) {
+    $depth = 0
+    $parentId = $target.ParentProcessId
+    while ($parentId -and ($parent = $targets | Where-Object { $_.ProcessId -eq $parentId } | Select-Object -First 1)) {
+        $depth++
+        $parentId = $parent.ParentProcessId
+    }
+    $target | Add-Member -NotePropertyName RestartDepth -NotePropertyValue $depth
+}
+foreach ($target in ($targets | Sort-Object RestartDepth -Descending)) {
+    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($target.ProcessId)"
+    if (-not $p) { continue }
+    if ($p.CreationDate -ne $target.CreationDate -or $p.CommandLine -ne $target.CommandLine) {
+        Write-Output "UNVERIFIED:$($target.ProcessId)"
+        exit 4
+    }
+    $handle = Get-Process -Id $p.ProcessId -ErrorAction Stop
+    Stop-Process -Id $p.ProcessId -ErrorAction Stop
+    if (-not $handle.WaitForExit(10000)) { throw "Process did not exit" }
+    Write-Output "STOPPED:$($p.ProcessId)"
+}
+""".replace("PIDS", pid_list).replace("SCRIPT_PATH", path_literal)
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Unable to stop paper processes; restart blocked") from error
+    if result.returncode:
+        unverified = next(
+            (line.strip() for line in result.stdout.splitlines()
+             if re.fullmatch(r"UNVERIFIED:[1-9][0-9]*", line.strip())),
+            None,
+        )
+        if unverified:
+            raise RuntimeError(
+                f"Cannot verify paper runner PID {unverified.split(':')[1]} belongs to this "
+                "script. Stop it with Ctrl+C in its own window, then retry."
+            )
+        raise RuntimeError("Unable to stop paper processes; restart blocked")
+    for line in result.stdout.splitlines():
+        if re.fullmatch(r"STOPPED:[1-9][0-9]*", line.strip()):
+            print(f"Stopped paper runner PID {line.strip().split(':')[1]}", flush=True)
 
 
 @contextmanager
@@ -202,11 +281,17 @@ def option_lot_size(master, security_id):
     return int(lot)
 
 
+class DhanRateLimitError(RuntimeError):
+    pass
+
+
 def response_data(response):
     if not isinstance(response, dict) or response.get("status") != "success":
         if isinstance(response, dict) and isinstance(response.get("remarks"), dict):
             code = response["remarks"].get("error_code")
             if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", code):
+                if code.upper() == "RL001":
+                    raise DhanRateLimitError("Dhan market data rate limit exceeded (RL001)")
                 raise RuntimeError(f"Dhan market data request failed ({code})")
         raise RuntimeError("Dhan market data request failed")
     data = response.get("data")
@@ -262,7 +347,7 @@ def completed_candles(data, now):
     })
 
 
-def executable_quote(payload, security_id, quantity, now, side=None):
+def executable_quote(payload, security_id, quantity, now, side=None, details=None):
     if quantity <= 0:
         raise ValueError("Invalid option quantity")
     if side not in (None, "buy", "sell"):
@@ -312,6 +397,14 @@ def executable_quote(payload, security_id, quantity, now, side=None):
     ask, best_ask = depth_price(sells, False, 1 if side == "sell" else quantity)
     if best_bid is None or best_ask is None or best_bid > best_ask:
         raise ValueError("Invalid or crossed option market")
+    spread_bps = (best_ask - best_bid) / ((best_ask + best_bid) / 2) * 10000
+    if side == "buy" and PAPER_LIVE_MAX_SPREAD_BPS and spread_bps > PAPER_LIVE_MAX_SPREAD_BPS:
+        raise ValueError(f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)")
+    if details is not None:
+        details.update({
+            "observed_at": now.isoformat(), "best_bid": best_bid,
+            "best_ask": best_ask, "spread_bps": spread_bps,
+        })
     return bid, ask, trade_time
 
 
@@ -336,6 +429,8 @@ class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
                  entry_deadline=None):
         self.client = client
+        self._request_times = {}
+        self._expiries = None
         self.master = master
         self.future = future
         self.report_path = report_path
@@ -387,16 +482,72 @@ class PaperLive:
         self.report["updated_at"] = datetime.now(IST).isoformat()
         save_report(self.report_path, self.report)
 
-    def quote(self, security_id, quantity, side):
-        data = response_data(self.client.quote_data({"NSE_FNO": [int(security_id)]}))
-        return executable_quote(data, security_id, quantity, datetime.now(IST), side)
+    def request_data(self, kind, method, *args, **kwargs):
+        intervals = {"data": 0.25, "chain": 3.1, "quote": 1.1}
+        kinds = ("data", "chain") if kind == "chain" else (kind,)
+        for attempt in range(3):
+            now = time.monotonic()
+            wait = max(
+                (self._request_times.get(key, float("-inf")) + intervals[key] - now)
+                for key in kinds
+            )
+            if wait > 0:
+                time.sleep(wait)
+            now = time.monotonic()
+            for key in kinds:
+                self._request_times[key] = now
+            try:
+                return response_data(method(*args, **kwargs))
+            except DhanRateLimitError:
+                if attempt == 2:
+                    raise
+                delay = 2 ** (attempt + 1)
+                print(f"Dhan rate limited; retrying in {delay} seconds", flush=True)
+                time.sleep(delay)
+
+    def quote(self, security_id, quantity, side, details=None):
+        data = self.request_data("quote", self.client.quote_data, {"NSE_FNO": [int(security_id)]})
+        return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+
+    def entry_window_open(self, now):
+        current = now.astimezone(IST).time()
+        return (
+            (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
+            and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
+        )
+
+    def loss_limit_reached(self):
+        if not PAPER_LIVE_MAX_CONSECUTIVE_LOSSES:
+            return False
+        streak = 0
+        for trade in reversed(self.report["closed_trades"]):
+            pnl = trade["gross_pnl"]
+            if not isinstance(pnl, (int, float)) or not math.isfinite(pnl):
+                raise ValueError("Invalid gross P&L in paper trade history")
+            if pnl >= 0:
+                break
+            streak += 1
+            if streak >= PAPER_LIVE_MAX_CONSECUTIVE_LOSSES:
+                return True
+        return False
+
+    def contract_cooling_down(self, security_id, now):
+        if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
+            return False
+        for trade in reversed(self.report["closed_trades"]):
+            if str(trade["security_id"]) == security_id and trade["exit_reason"] == "STOP_LOSS":
+                stopped = datetime.fromisoformat(trade["exit_time"])
+                if stopped.tzinfo is None or stopped > now:
+                    raise ValueError("Invalid stop-loss exit time in paper trade history")
+                return (now - stopped).total_seconds() < PAPER_LIVE_STOP_COOLDOWN_SECONDS
+        return False
 
     def maybe_enter(self, indicators, now):
-        if (
-            self.position
-            or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS
-            or (self.entry_deadline is not None and datetime.now(IST) >= self.entry_deadline)
-        ):
+        if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
+            return
+        entry_check_now = datetime.now(IST)
+        if ((self.entry_deadline is not None and entry_check_now >= self.entry_deadline)
+                or not self.entry_window_open(entry_check_now) or self.loss_limit_reached()):
             return
         close, ema, rsi, vwap = (
             indicators["close"], indicators["ema_9"], indicators["rsi"], indicators["vwap"]
@@ -407,14 +558,17 @@ class PaperLive:
             side = "pe"
         else:
             return
-        expiries = response_data(self.client.expiry_list(INDEX_ID, "IDX_I")).get("data")
-        if not isinstance(expiries, list):
-            raise ValueError("Invalid option expiry response")
+        if self._expiries is None:
+            expiries = self.request_data("data", self.client.expiry_list, INDEX_ID, "IDX_I").get("data")
+            if not isinstance(expiries, list):
+                raise ValueError("Invalid option expiry response")
+            self._expiries = expiries
+        expiries = self._expiries
         eligible = sorted(x for x in expiries if x >= now.date().isoformat())
         if not eligible:
             raise ValueError("No current option expiry")
         expiry = eligible[0]
-        chain = response_data(self.client.option_chain(INDEX_ID, "IDX_I", expiry)).get("data")
+        chain = self.request_data("chain", self.client.option_chain, INDEX_ID, "IDX_I", expiry).get("data")
         if not isinstance(chain, dict) or not chain.get("oc"):
             raise ValueError("Invalid option chain")
         spot = float(chain["last_price"])
@@ -422,18 +576,37 @@ class PaperLive:
             raise ValueError("Invalid index price in option chain")
         strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
         security_id = str(chain["oc"][strike][side]["security_id"])
+        if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
+            return
         quantity = option_lot_size(self.master, security_id) * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
-        _, ask, trade_time = self.quote(security_id, quantity, "buy")
-        if self.entry_deadline is not None and datetime.now(IST) >= self.entry_deadline:
-            print("Entry skipped: session deadline passed while fetching data", flush=True)
+        quote_details = {}
+        _, ask, trade_time = self.quote(security_id, quantity, "buy", quote_details)
+        entry_now = datetime.now(IST)
+        if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
+                or not self.entry_window_open(entry_now)):
+            print("Entry skipped: entry window closed while fetching data", flush=True)
             return
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
             "side": side.upper(), "quantity": quantity, "entry_price": ask,
-            "entry_time": datetime.now(IST).isoformat(),
+            "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
+            "entry_quote": quote_details,
+            "entry_controls": {
+                "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
+                "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
+                "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+                "entry_start_time": (
+                    PAPER_LIVE_ENTRY_START_TIME.isoformat(timespec="minutes")
+                    if PAPER_LIVE_ENTRY_START_TIME is not None else None
+                ),
+                "entry_end_time": (
+                    PAPER_LIVE_ENTRY_END_TIME.isoformat(timespec="minutes")
+                    if PAPER_LIVE_ENTRY_END_TIME is not None else None
+                ),
+            },
             "stop_loss": max(0.05, ask - STOP_LOSS_POINTS),
             "target": ask + TARGET_POINTS,
         }
@@ -444,7 +617,8 @@ class PaperLive:
         if not self.position:
             return
         position = self.position
-        bid, _, trade_time = self.quote(position["security_id"], position["quantity"], "sell")
+        quote_details = {}
+        bid, _, trade_time = self.quote(position["security_id"], position["quantity"], "sell", quote_details)
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
         reason = force_reason
@@ -460,6 +634,7 @@ class PaperLive:
         trade = {
             **position, "exit_time": now.isoformat(), "exit_price": bid,
             "exit_last_trade_time": trade_time.isoformat(), "exit_reason": reason,
+            "exit_quote": quote_details,
             "gross_pnl": pnl, "net_pnl": None,
         }
         self.report["closed_trades"].append(trade)
@@ -472,10 +647,10 @@ class PaperLive:
 
     def candles(self, now):
         today = now.date()
-        data = response_data(self.client.intraday_minute_data(
+        data = self.request_data("data", self.client.intraday_minute_data,
             self.future, "NSE_FNO", "FUTIDX", today.isoformat(),
             (today + timedelta(days=1)).isoformat(), interval=1,
-        ))
+        )
         frame = completed_candles(data, now)
         latest = frame.index[-1]
         if latest == self.last_candle:
@@ -494,6 +669,8 @@ def main():
                         help="Stop after this many minutes; 0 means market close")
     parser.add_argument("--resume", type=Path,
                         help="Resume a same-day report with an unpriced open paper position")
+    parser.add_argument("--restart", action="store_true",
+                        help="Force-stop verified Windows paper runners and resume their saved report")
     args = parser.parse_args()
     if args.duration_minutes < 0:
         parser.error("--duration-minutes cannot be negative")
@@ -501,6 +678,8 @@ def main():
         raise RuntimeError("Unexpected Dhan API endpoint")
     now = datetime.now(IST)
     start, end = session_window(now)
+    if args.restart:
+        stop_paper_processes(running_paper_processes(), Path(__file__))
     stopping = False
 
     def request_stop(_signum, _frame):

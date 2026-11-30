@@ -175,6 +175,36 @@ owner in `recovery_history`. Previous-day unpriced positions or multiple
 same-day reports require manual reconciliation; they are never silently
 discarded.
 
+Optional `.env` entry filters apply only to `PAPER LIVE DATA`; defaults preserve
+the existing strategy and do not affect protective exits:
+
+```text
+PAPER_LIVE_STOP_COOLDOWN_SECONDS=0
+PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=0
+PAPER_LIVE_MAX_SPREAD_BPS=0
+PAPER_LIVE_ENTRY_START_TIME=
+PAPER_LIVE_ENTRY_END_TIME=
+```
+
+Zero disables each numeric filter. The cooldown applies to the same contract
+after a stop; the consecutive gross-loss cap stops further entries for the
+session once reached. Both use the saved trade history after resume. Spread
+is measured in basis points of the best-bid/ask midpoint, using the current
+quote; entry requires sufficient displayed ask depth. The optional IST times
+must be `HH:MM`: the start is inclusive and the end exclusive. Invalid values
+fail at startup. Existing 30-second last-trade-age and depth checks still
+apply to entries and exits; last-trade age does not establish book freshness.
+New trades record the observed best bid, best ask, spread and local quote
+observation time and entry-filter settings; these are not exchange depth-update
+timestamps.
+
+The runner spaces quote, historical-data and option-chain requests and retries
+`RL001` with backoff; it caches the expiry list, not executable quotes. These
+limits are process-local, not account-wide: other clients can still exhaust
+the shared quota. No fees or additional slippage are assumed. These controls
+do not establish profitability, and changing them requires restarting the
+paper runner after its current session is safely stopped or finished.
+
 **Live Trading Mode (not validated; do not use):**
 ```bash
 python main.py --live
@@ -199,6 +229,21 @@ paper flow, paper wind-down, live mode, API connection test, or test suite.
 
 Live mode still requires the explicit `LIVE` confirmation and all fail-closed
 environment guards. The launcher never enables live guards automatically.
+
+Select **7. Restart PAPER LIVE DATA** and type `RESTART` to force-stop verified
+runners for this script and resume the saved same-day paper report. From CMD
+in the project directory, the equivalent is:
+
+```cmd
+.venv\Scripts\python.exe -u "%CD%\paper_live.py" --restart
+```
+
+Restart is Windows-only and forceful: the old process cannot finalize its
+session. The last saved report and any simulated open position are preserved
+and recovered; an interrupted update may not have reached the report. Restart
+refuses to stop runners whose absolute script path cannot be verified, including
+older relative-path invocations. Stop those with Ctrl+C in their own window.
+It does not delete reports or enable live orders.
 
 ### Runtime modes via `.env`
 

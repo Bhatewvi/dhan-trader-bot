@@ -4,7 +4,10 @@ Store sensitive credentials and strategy parameters here.
 """
 
 import os
+import math
+import re
 from dataclasses import dataclass
+from datetime import time
 from pathlib import Path
 
 try:
@@ -214,6 +217,46 @@ TARGET_POINTS = _env_float("TARGET_POINTS", 40.0)
 SLIPPAGE_BUFFER = _env_float("SLIPPAGE_BUFFER", 5.0)
 MAX_DAILY_LOSS = _env_float("MAX_DAILY_LOSS", 5000.0)
 MAX_POSITIONS = _env_int("MAX_POSITIONS", 1)
+
+# Optional paper-live entry controls. Zero or an empty time disables each filter.
+def _paper_nonnegative(name: str, integer: bool = False):
+    raw = os.getenv(name, "0").strip()
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a non-negative number") from error
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return value
+
+
+def _paper_entry_time(name: str):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    if not re.fullmatch(r"\d{2}:\d{2}", raw):
+        raise ValueError(f"{name} must be empty or HH:MM")
+    try:
+        return time.fromisoformat(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be empty or a valid HH:MM") from error
+
+
+PAPER_LIVE_STOP_COOLDOWN_SECONDS = _paper_nonnegative(
+    "PAPER_LIVE_STOP_COOLDOWN_SECONDS", integer=True
+)
+PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
+    "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", integer=True
+)
+PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
+PAPER_LIVE_ENTRY_START_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
+PAPER_LIVE_ENTRY_END_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_END_TIME")
+if (
+    PAPER_LIVE_ENTRY_START_TIME is not None
+    and PAPER_LIVE_ENTRY_END_TIME is not None
+    and PAPER_LIVE_ENTRY_START_TIME >= PAPER_LIVE_ENTRY_END_TIME
+):
+    raise ValueError("PAPER_LIVE_ENTRY_START_TIME must precede PAPER_LIVE_ENTRY_END_TIME")
 
 # =============================================================================
 # RATE LIMITING
