@@ -9,6 +9,7 @@ import signal
 import sys
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from candle_builder import CandleBuilder
 from config import (
@@ -30,7 +31,10 @@ from market_feed import MarketFeedHandler, MockMarketFeed
 from models import Candle, Signal, Tick
 from order_manager import OrderManager
 from strategy import AlphaEngine
-from utils import is_market_hours, logger, time_to_market_open
+from utils import is_market_hours, logger, time_to_market_open, trading_deadline
+
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class ScalpingBot:
@@ -234,6 +238,14 @@ class ScalpingBot:
             logger.info("Order executor cancelled")
             raise
 
+    async def _session_cutoff(self) -> None:
+        now = datetime.now(IST)
+        deadline = trading_deadline(now, TRADING_END_TIME)
+        await asyncio.sleep(max(0.0, (deadline - now).total_seconds()))
+        self.alpha_engine.set_entries_enabled(False)
+        logger.warning("Session cutoff reached; stopping entries and closing positions")
+        self.request_shutdown()
+
     async def _heartbeat(self) -> None:
         """
         Periodic heartbeat for monitoring and maintenance.
@@ -289,7 +301,12 @@ class ScalpingBot:
             await self.enter_paper_end("WEEKEND_SAFE_DEFAULT")
             self._shutdown_event.set()
             return
-        logger.info("🚀 NIFTY SCALPING BOT STARTING")
+        now = datetime.now(IST)
+        if now >= trading_deadline(now, TRADING_END_TIME):
+            logger.warning("Session cutoff reached; refusing to start market workers")
+            await self.shutdown()
+            return
+        logger.info("🚀 BANK NIFTY SCALPING BOT STARTING")
         logger.info(
             f"   Mode: {'PAPER TRADING' if self.paper_trading else 'LIVE TRADING'}"
         )
@@ -321,6 +338,7 @@ class ScalpingBot:
             asyncio.create_task(self._signal_processor(), name="signal_processor"),
             asyncio.create_task(self._order_executor(), name="order_executor"),
             asyncio.create_task(self._heartbeat(), name="heartbeat"),
+            asyncio.create_task(self._session_cutoff(), name="session_cutoff"),
         ]
 
         # Wait for shutdown signal
@@ -419,6 +437,8 @@ class ScalpingBot:
         if self.order_manager.has_open_position:
             logger.info("Closing open positions...")
             await self.order_manager.close_all_positions("SHUTDOWN")
+            if self.order_manager.has_open_position:
+                logger.error("Shutdown could not confirm position closure; position remains open")
 
         # Stop market feed
         await self.market_feed.stop()

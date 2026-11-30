@@ -309,6 +309,18 @@ simulation. Its hard cutoff is 15:00 IST (or `TRADING_END_TIME` if earlier); kee
 window open and the computer awake. Other menu choices run the original mock
 paper flow, paper wind-down, live mode, API connection test, or test suite.
 
+`TRADING_END_TIME` can shorten the session but cannot extend it past 15:00 IST,
+even when an existing environment still says `15:30`. Entries are checked
+again after fetching their quote. The paper-live runner attempts square-off
+at its deadline and records `DAILY_CUTOFF` exits at 15:00 IST or
+`SESSION_CUTOFF` exits at an earlier configured close, using actual valid quote
+depth and execution time, never a backdated fill. Unavailable or stale quotes
+leave an explicit `OPEN_POSITION_UNPRICED` report rather than a fabricated
+closure. Network delays can delay square-off; an exact fill time is not
+guaranteed. The original paper flow has a dedicated cutoff timer, independent
+of its minute heartbeat, and allows closing sells even after its daily entry
+loss limit. Live-order guards are unchanged.
+
 Run `paper_status.bat` to display the PIDs, status and start time of verified
 paper-live processes for this workspace. It does not start or stop them.
 `UNKNOWN` means a process could not be identified reliably, including an
@@ -425,7 +437,7 @@ PAPER_END_FINALIZE_METRICS=true
 PAPER_END_SAVE_SUMMARY=true
 PAPER_END_SUMMARY_PATH=artifacts/paper_end_summary.json
 TRADING_START_TIME=09:15
-TRADING_END_TIME=15:30
+TRADING_END_TIME=15:00
 ```
 
 PAPER_END summaries contain modeled paper P&L only. Fees and slippage are marked

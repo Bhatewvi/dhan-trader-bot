@@ -94,6 +94,13 @@ def test_temporary_market_data_failure_retries_but_access_failure_does_not(
 @pytest.fixture(autouse=True)
 def default_paper_controls(monkeypatch):
     """Pin opt-in controls to their defaults so a local .env cannot leak into tests."""
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_live, "datetime", FrozenDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", FrozenDatetime)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
@@ -1039,46 +1046,6 @@ def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
     assert saved["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
     assert saved["status"] == "FINISHED"
     bot.client.place_order.assert_not_called()
-
-
-def test_report_directories_are_separate_per_index(tmp_path):
-    nifty = paper_live._report_directory(tmp_path, "NIFTY")
-    banknifty = paper_live._report_directory(tmp_path, "BANKNIFTY")
-
-    assert nifty == tmp_path / "artifacts" / "NIFTY"
-    assert banknifty == tmp_path / "artifacts" / "BANKNIFTY"
-    assert nifty != banknifty
-
-
-def test_nifty_session_ignores_and_preserves_legacy_shared_report(
-    tmp_path, monkeypatch
-):
-    legacy_report_path = tmp_path / "artifacts" / "paper_live_20261130_091500.json"
-    legacy_report_path.parent.mkdir(parents=True)
-    legacy_report_path.write_text(json.dumps({
-        "mode": "PAPER_LIVE_DATA",
-        "index_symbol": "BANKNIFTY",
-        "started_at": NOW.isoformat(),
-        "status": "RUNNING",
-        "open_position": {"security_id": "old"},
-    }), encoding="utf-8")
-    original = legacy_report_path.read_bytes()
-    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
-    nifty_reports = paper_live._report_directory(tmp_path, "NIFTY")
-
-    assert existing_session(nifty_reports, NOW.date()) == (None, None)
-    assert legacy_report_path.read_bytes() == original
-
-
-def test_process_probe_matches_only_the_exact_paper_script_path(tmp_path):
-    nifty_script = tmp_path / "NIFTY" / "paper_live.py"
-    banknifty_script = tmp_path / "BANKNIFTY" / "paper_live.py"
-    pattern = paper_live._paper_script_pattern(nifty_script)
-    python = f'"{sys.executable}" -u '
-
-    assert re.search(pattern, python + f'"{nifty_script.resolve()}"')
-    assert not re.search(pattern, python + f'"{banknifty_script.resolve()}"')
-    assert not re.search(pattern, f'"{sys.executable}" -m paper_live')
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")

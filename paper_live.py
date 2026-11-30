@@ -46,13 +46,12 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
-from utils import logger, select_active_expiry
+from utils import logger, select_active_expiry, trading_deadline
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
-PAPER_DAILY_CUTOFF = clock_time(15, 0)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
 
@@ -266,13 +265,12 @@ def existing_session(directory, today, requested=None):
 
 
 def session_window(now):
-    close = min(clock_time.fromisoformat(TRADING_END_TIME), PAPER_DAILY_CUTOFF)
-    end = datetime.combine(now.date(), close, tzinfo=IST)
+    end = trading_deadline(now, TRADING_END_TIME)
     start = datetime.combine(now.date(), START, tzinfo=IST)
     if now.weekday() > 4 or now >= end or end <= start:
         raise RuntimeError(
-            "No current weekday trading session; start before the configured close "
-            "(PAPER LIVE DATA stops no later than 15:00 IST)"
+            f"No current weekday trading session; start before {end:%H:%M} IST close "
+            "(15:00 IST safety cutoff)"
         )
     return start, end
 
@@ -744,7 +742,7 @@ class PaperLive:
     def entry_window_open(self, now):
         current = now.astimezone(IST).time()
         return (
-            current < PAPER_DAILY_CUTOFF
+            now < trading_deadline(now, TRADING_END_TIME)
             and (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
         )
@@ -914,7 +912,13 @@ class PaperLive:
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
-        reason = "DAILY_CUTOFF" if now.time() >= PAPER_DAILY_CUTOFF else force_reason
+        reason = force_reason
+        if now >= trading_deadline(now, TRADING_END_TIME):
+            reason = (
+                "DAILY_CUTOFF"
+                if now.astimezone(IST).time() >= clock_time(15, 0)
+                else "SESSION_CUTOFF"
+            )
         if not reason and bid <= position["stop_loss"]:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
@@ -971,7 +975,10 @@ class PaperLive:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration-minutes", type=int, default=0,
-                        help="Stop after this many minutes, no later than 15:00 IST")
+                        help=(
+                            "Stop after this many minutes; 0 means the session cutoff, "
+                            "no later than 15:00 IST"
+                        ))
     parser.add_argument("--resume", type=Path,
                         help="Resume a same-day report with an unpriced open paper position")
     parser.add_argument("--restart", action="store_true",

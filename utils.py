@@ -8,8 +8,9 @@ import functools
 import logging
 import os
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as clock_time, timedelta
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 from config import LOG_FILE, LOG_LEVEL, STRIKE_INTERVAL
 
@@ -324,6 +325,15 @@ def async_retry(max_retries: int = 3, delay: float = 1.0, backoff: float = 2.0):
 # =============================================================================
 # MARKET HOURS UTILITIES
 # =============================================================================
+
+
+def trading_deadline(now: datetime, configured_end: str) -> datetime:
+    """Honor earlier session ends, with a non-overridable 15:00 IST ceiling."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("Trading deadline requires a timezone-aware clock")
+    local = now.astimezone(ZoneInfo("Asia/Kolkata"))
+    end = min(clock_time.fromisoformat(configured_end), clock_time(15))
+    return datetime.combine(local.date(), end, tzinfo=local.tzinfo)
 
 
 def is_market_hours(check_time: Optional[datetime] = None) -> bool:
