@@ -51,7 +51,16 @@ INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
-REPORT_DIR = Path(__file__).resolve().parent / "artifacts"
+
+
+def _report_directory(root, index_symbol):
+    namespace = re.sub(r"[^A-Z0-9_-]", "_", index_symbol.upper())
+    if not namespace:
+        raise ValueError("Index symbol cannot be empty")
+    return Path(root) / "artifacts" / namespace
+
+
+REPORT_DIR = _report_directory(Path(__file__).resolve().parent, INDEX_SYMBOL)
 
 
 def _paper_script_pattern(script_path):
@@ -566,6 +575,7 @@ class PaperLive:
         self.report_path = report_path
         self.report = resume_report if resume_report is not None else {
             "mode": "PAPER_LIVE_DATA",
+            "index_symbol": INDEX_SYMBOL,
             "started_at": datetime.now(IST).isoformat(),
             "futures_security_id": future,
             "live_orders_enabled": False,

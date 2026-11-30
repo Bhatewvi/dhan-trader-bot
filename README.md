@@ -162,8 +162,9 @@ hard-coded weekday, so broker-provided holiday adjustments are honored. The
 paper live-data runner reads option lot units from the instrument master;
 `LOT_SIZE` and `STRIKE_INTERVAL` configure the main bot.
 
-Session reports are written under `artifacts/`. They include losing as well as
-winning trades and gross simulated P&L. Quote depth timestamps, actual fills,
+Session reports are written under `artifacts/<INDEX_SYMBOL>/`, keeping NIFTY
+and BANKNIFTY sessions separate. They include losing as well as winning trades
+and gross simulated P&L. Quote depth timestamps, actual fills,
 brokerage, taxes and additional slippage are not verified or modeled, so net
 profitability is unknown. A position that cannot be priced at shutdown remains
 open in the report rather than being assigned a fabricated exit. Resume such a
