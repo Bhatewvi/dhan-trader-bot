@@ -24,6 +24,13 @@ NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
 @pytest.fixture(autouse=True)
 def default_paper_controls(monkeypatch):
     """Pin opt-in controls to their defaults so a local .env cannot leak into tests."""
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_live, "datetime", FrozenDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", FrozenDatetime)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
@@ -525,11 +532,93 @@ def test_session_window_waits_before_open_and_rejects_weekend_or_after_close(mon
     before_open = NOW.replace(hour=8)
     start, end = session_window(before_open)
     assert start.hour == 9 and start.minute == 15
-    assert end.hour == 15 and end.minute == 30
+    assert end.hour == 15 and end.minute == 0
     with pytest.raises(RuntimeError, match="weekday"):
         session_window(NOW.replace(day=29))
     with pytest.raises(RuntimeError, match="close"):
         session_window(NOW.replace(hour=15, minute=30))
+
+
+def test_three_pm_cutoff_rejects_start_and_preserves_earlier_close(monkeypatch):
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
+    with pytest.raises(RuntimeError, match="close"):
+        session_window(NOW.replace(hour=15, minute=0))
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "14:30")
+    assert session_window(NOW)[1].time() == clock_time(14, 30)
+
+
+def test_three_pm_cutoff_blocks_entries_before_any_data_request(tmp_path, monkeypatch):
+    bot = make_entry_bot(tmp_path)
+
+    class AfterCutoff(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(hour=15, minute=0)
+
+    monkeypatch.setattr(paper_live, "datetime", AfterCutoff)
+    bot.quote = Mock(return_value=(100, 101, NOW))
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+    bot.quote.assert_not_called()
+
+
+def test_three_pm_cutoff_rechecks_an_inflight_entry_quote(tmp_path, monkeypatch):
+    bot = make_entry_bot(tmp_path)
+    clock = [NOW.replace(hour=14, minute=59, second=59)]
+
+    class CutoffClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    def delayed_quote(*args, **kwargs):
+        clock[0] = NOW.replace(hour=15, minute=0)
+        return 100, 101, clock[0]
+
+    monkeypatch.setattr(paper_live, "datetime", CutoffClock)
+    bot.quote = Mock(side_effect=delayed_quote)
+    bot.maybe_enter(LONG_SIGNAL, clock[0])
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("quote_age", [0, 31])
+def test_three_pm_square_off_uses_valid_depth_or_retains_position(
+    tmp_path, monkeypatch, quote_age,
+):
+    bot = make_entry_bot(tmp_path)
+    cutoff = NOW.replace(hour=15, minute=0)
+
+    class CutoffClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cutoff
+
+    bot.position = {
+        "security_id": "123", "quantity": 60, "entry_price": 100,
+        "entry_time": (cutoff - timedelta(minutes=1)).isoformat(),
+        "stop_loss": 80, "target": 140, "side": "CE", "strike": 64000,
+    }
+    bot.persist()
+    bot.client.quote_data.return_value = {
+        "status": "success",
+        "data": quote(cutoff - timedelta(seconds=quote_age), bid=120, ask=121),
+    }
+    monkeypatch.setattr(paper_live, "datetime", CutoffClock)
+    if quote_age:
+        with pytest.raises(paper_live.QuoteRejection, match="stale"):
+            bot.maybe_exit()
+        assert bot.position is not None
+        assert bot.report["closed_trades"] == []
+    else:
+        bot.maybe_exit()
+        assert bot.position is None
+        trade = bot.report["closed_trades"][-1]
+        assert trade["exit_reason"] == "SESSION_CUTOFF"
+        assert trade["exit_price"] == 120
+        assert trade["exit_time"] == cutoff.isoformat()
+    bot.client.place_order.assert_not_called()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")

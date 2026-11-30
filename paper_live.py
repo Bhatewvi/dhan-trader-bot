@@ -40,7 +40,7 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
-from utils import logger
+from utils import logger, trading_deadline
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
@@ -243,10 +243,13 @@ def existing_session(directory, today, requested=None):
 
 
 def session_window(now):
-    end = datetime.combine(now.date(), clock_time.fromisoformat(TRADING_END_TIME), tzinfo=IST)
+    end = trading_deadline(now, TRADING_END_TIME)
     start = datetime.combine(now.date(), START, tzinfo=IST)
     if now.weekday() > 4 or now >= end or end <= start:
-        raise RuntimeError("No current weekday trading session; start before the configured close")
+        raise RuntimeError(
+            f"No current weekday trading session; start before {end:%H:%M} IST close "
+            "(15:00 IST safety cutoff)"
+        )
     return start, end
 
 
@@ -654,7 +657,8 @@ class PaperLive:
     def entry_window_open(self, now):
         current = now.astimezone(IST).time()
         return (
-            (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
+            now < trading_deadline(now, TRADING_END_TIME)
+            and (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
         )
 
@@ -780,6 +784,8 @@ class PaperLive:
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
         reason = force_reason
+        if now >= trading_deadline(now, TRADING_END_TIME):
+            reason = "SESSION_CUTOFF"
         if not reason and bid <= position["stop_loss"]:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
@@ -829,7 +835,7 @@ class PaperLive:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration-minutes", type=int, default=0,
-                        help="Stop after this many minutes; 0 means market close")
+                        help="Stop after this many minutes; 0 means the session cutoff")
     parser.add_argument("--resume", type=Path,
                         help="Resume a same-day report with an unpriced open paper position")
     parser.add_argument("--restart", action="store_true",

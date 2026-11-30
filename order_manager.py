@@ -6,6 +6,7 @@ Handles order execution, position tracking, and risk management.
 import asyncio
 from datetime import datetime
 from typing import Dict, Optional
+from zoneinfo import ZoneInfo
 
 from dhanhq import dhanhq
 
@@ -23,10 +24,17 @@ from config import (
     SLIPPAGE_BUFFER,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
+    TRADING_END_TIME,
     validate_live_mode,
 )
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
-from utils import SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger
+from utils import (
+    SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger,
+    trading_deadline,
+)
+
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class OrderManager:
@@ -176,13 +184,18 @@ class OrderManager:
         Returns:
             OrderResponse or None if failed
         """
+        now = datetime.now(IST)
+        if transaction_type == "BUY" and now >= trading_deadline(now, TRADING_END_TIME):
+            logger.warning("Entry blocked: session cutoff reached")
+            return None
+
         # Enforce rate limiting
         await self._order_throttle.acquire()
 
         async with self._lock:
             # Check daily loss limit
-            if self._daily_stats.total_pnl <= -MAX_DAILY_LOSS:
-                logger.error("❌ Daily loss limit reached. No more orders allowed.")
+            if transaction_type == "BUY" and self._daily_stats.total_pnl <= -MAX_DAILY_LOSS:
+                logger.error("❌ Daily loss limit reached. New entries are blocked.")
                 return None
 
             # Check position limit
@@ -202,6 +215,11 @@ class OrderManager:
                     price = ltp + SLIPPAGE_BUFFER
                 else:
                     price = max(0.05, ltp - SLIPPAGE_BUFFER)  # Min tick size
+
+            now = datetime.now(IST)
+            if transaction_type == "BUY" and now >= trading_deadline(now, TRADING_END_TIME):
+                logger.warning("Entry blocked: session cutoff reached while preparing order")
+                return None
 
             logger.info(
                 f"📝 Placing order: {transaction_type} {quantity} @ {price:.2f} "
@@ -358,13 +376,13 @@ class OrderManager:
         if position.should_exit_sl(current_ltp):
             logger.warning(f"🛑 Stop Loss Hit! LTP: {current_ltp:.2f}")
             await self._exit_position(current_ltp, "STOP_LOSS")
-            return True
+            return not self.has_open_position
 
         # Check target
         if position.should_exit_target(current_ltp):
             logger.info(f"🎉 Target Hit! LTP: {current_ltp:.2f}")
             await self._exit_position(current_ltp, "TARGET")
-            return True
+            return not self.has_open_position
 
         return False
 
@@ -382,6 +400,11 @@ class OrderManager:
             quantity=position.quantity,
             price=exit_price - SLIPPAGE_BUFFER,  # Marketable limit for exit
         )
+
+        if (order is None or order.status != OrderStatus.FILLED
+                or order.filled_quantity != position.quantity):
+            logger.error("Exit fill not confirmed; retaining the open position")
+            return
 
         if order:
             # Calculate P&L
