@@ -300,9 +300,17 @@ class ScalpingBot:
             time_to_open = time_to_market_open()
             if time_to_open:
                 logger.info(f"Market closed. Opening in: {time_to_open}")
-                logger.info("Waiting for market to open...")
-                # In production, you might want to wait here
-                # await asyncio.sleep(time_to_open.total_seconds())
+                now = datetime.now()
+                if (now + time_to_open).date() == now.date():
+                    logger.info("Waiting for market to open...")
+                    try:
+                        await asyncio.wait_for(
+                            self._shutdown_event.wait(),
+                            timeout=time_to_open.total_seconds(),
+                        )
+                        return
+                    except asyncio.TimeoutError:
+                        pass
 
         self._running = True
 

@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -128,5 +129,53 @@ def test_paper_end_closeout_calls_paper_exit_only_when_enabled(monkeypatch):
         )
         await bot.enter_paper_end("TEST_FLATTEN")
         bot.order_manager.close_all_positions.assert_awaited_once_with("PAPER_END")
+
+    asyncio.run(run())
+
+
+def test_pre_market_start_waits_and_can_be_cancelled(monkeypatch):
+    class BeforeOpen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 30, 9, 10)
+
+    monkeypatch.setattr(main, "datetime", BeforeOpen)
+    monkeypatch.setattr(main, "is_market_hours", lambda: False)
+    monkeypatch.setattr(main, "time_to_market_open", lambda: timedelta(minutes=5))
+
+    async def run():
+        bot = ScalpingBot(trading_mode="PAPER")
+        bot.market_feed.start = AsyncMock()
+        task = asyncio.create_task(bot.start())
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        bot.market_feed.start.assert_not_awaited()
+        bot.request_shutdown()
+        await asyncio.wait_for(task, timeout=1)
+        bot.market_feed.start.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_pre_market_start_launches_workers_after_open(monkeypatch):
+    class BeforeOpen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 30, 9, 10)
+
+    monkeypatch.setattr(main, "datetime", BeforeOpen)
+    monkeypatch.setattr(main, "is_market_hours", lambda: False)
+    monkeypatch.setattr(main, "time_to_market_open", lambda: timedelta(milliseconds=10))
+
+    async def run():
+        bot = ScalpingBot(trading_mode="PAPER")
+
+        async def feed_start():
+            bot.request_shutdown()
+
+        bot.market_feed.start = AsyncMock(side_effect=feed_start)
+        bot.market_feed.stop = AsyncMock()
+        await asyncio.wait_for(bot.start(), timeout=1)
+        bot.market_feed.start.assert_awaited_once()
 
     asyncio.run(run())

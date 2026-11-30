@@ -55,6 +55,13 @@ def test_missing_and_unparseable_states():
     )[0] == auth.TokenState.UNPARSEABLE_EXP
 
 
+def test_explicit_credentials_are_checked_instead_of_environment_token(monkeypatch):
+    now = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    monkeypatch.setenv("DHAN_ACCESS_TOKEN", _jwt(now + timedelta(hours=2)))
+    expired = auth.DhanCredentials("client", _jwt(now - timedelta(seconds=1)))
+    assert auth.inspect_token_state(expired, now=now)[0] == auth.TokenState.EXPIRED
+
+
 def test_expired_token_renewal_is_non_retryable(monkeypatch):
     now = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
     credentials = auth.DhanCredentials(

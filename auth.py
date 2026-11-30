@@ -249,9 +249,12 @@ def inspect_token_state(
     lead_seconds: Optional[int] = None,
 ) -> tuple[TokenState, Optional[datetime], int]:
     """Inspect local token expiry without exposing token material."""
-    credentials = credentials or load_credentials()
-    token = os.getenv("DHAN_ACCESS_TOKEN", "")
-    if not token and credentials:
+    if credentials is None:
+        token = os.getenv("DHAN_ACCESS_TOKEN", "")
+        if not token:
+            credentials = load_credentials()
+            token = credentials.access_token if credentials else ""
+    else:
         token = credentials.access_token
     if not token or token == "YOUR_ACCESS_TOKEN":
         return TokenState.MISSING, None, 0

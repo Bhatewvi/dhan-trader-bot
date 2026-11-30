@@ -1,0 +1,392 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock
+
+import pandas as pd
+import pytest
+
+from paper_live import (
+    IST, PaperLive, completed_candles, executable_quote, existing_session,
+    select_future, session_lock, session_window,
+)
+import paper_live
+
+
+NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
+
+
+def historical(count=18):
+    start = NOW.replace(hour=9, minute=15)
+    return {
+        "timestamp": [int((start + timedelta(minutes=i)).timestamp()) for i in range(count)],
+        "open": [100.0] * count,
+        "high": [102.0] * count,
+        "low": [99.0] * count,
+        "close": [101.0] * count,
+        "volume": [20.0] * count,
+    }
+
+
+def quote(now, bid=100, ask=101, quantity=60):
+    return {"data": {"NSE_FNO": {"123": {
+        "last_trade_time": now.strftime("%d/%m/%Y %H:%M:%S"),
+        "depth": {
+            "buy": [{"price": bid, "quantity": quantity}],
+            "sell": [{"price": ask, "quantity": quantity}],
+        },
+    }}}}
+
+
+def test_completed_candles_exclude_current_and_require_full_session():
+    frame = completed_candles(historical(), NOW)
+    assert len(frame) == 17
+    assert frame.index[-1] == NOW - timedelta(minutes=1)
+    data = historical()
+    for values in data.values():
+        del values[3]
+    with pytest.raises(ValueError, match="gaps"):
+        completed_candles(data, NOW)
+
+
+def test_quote_requires_recent_trade_and_sufficient_displayed_liquidity():
+    assert executable_quote(quote(NOW), "123", 60, NOW)[:2] == (100, 101)
+    with pytest.raises(ValueError, match="stale"):
+        executable_quote(quote(NOW - timedelta(seconds=31)), "123", 60, NOW)
+    with pytest.raises(ValueError, match="liquidity"):
+        executable_quote(quote(NOW, quantity=30), "123", 60, NOW)
+    with pytest.raises(ValueError, match="crossed"):
+        executable_quote(quote(NOW, bid=102, ask=101), "123", 60, NOW)
+
+
+def test_quote_simulates_fills_across_multiple_depth_levels():
+    payload = quote(NOW, bid=100, ask=101, quantity=30)
+    depth = payload["data"]["NSE_FNO"]["123"]["depth"]
+    depth["buy"].append({"price": 99, "quantity": 30})
+    depth["sell"].append({"price": 102, "quantity": 30})
+    bid, ask, _ = executable_quote(payload, "123", 60, NOW)
+    assert bid == 99.5
+    assert ask == 101.5
+
+
+def test_exit_requires_only_sell_side_depth_for_full_quantity():
+    payload = quote(NOW, quantity=60)
+    payload["data"]["NSE_FNO"]["123"]["depth"]["sell"][0]["quantity"] = 1
+    bid, _, _ = executable_quote(payload, "123", 60, NOW, "sell")
+    assert bid == 100
+    with pytest.raises(ValueError, match="liquidity"):
+        executable_quote(payload, "123", 60, NOW, "buy")
+
+
+def test_future_selection_uses_nearest_unexpired_bank_nifty_contract():
+    master = pd.DataFrame([
+        {"SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
+         "SEM_TRADING_SYMBOL": "BANKNIFTY-DEC-FUT", "SEM_EXPIRY_DATE": "2026-12-29",
+         "SEM_SMST_SECURITY_ID": "2"},
+        {"SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
+         "SEM_TRADING_SYMBOL": "BANKNIFTY-NOV-FUT", "SEM_EXPIRY_DATE": "2026-11-25",
+         "SEM_SMST_SECURITY_ID": "1"},
+    ])
+    assert select_future(master, NOW.date()) == "2"
+
+
+@pytest.mark.parametrize(("exit_bid", "expected"), [(142, 2460), (79, -1320)])
+def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bid, expected):
+    current = datetime.now(IST).replace(microsecond=0)
+    master = pd.DataFrame([{
+        "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
+        "SEM_LOT_UNITS": "30",
+    }])
+    client = Mock()
+    client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
+    client.option_chain.return_value = {
+        "status": "success", "data": {"data": {
+            "last_price": 64000, "oc": {"64000.000000": {"ce": {"security_id": 123}}}
+        }},
+    }
+    client.quote_data.side_effect = [
+        {"status": "success", "data": quote(current, bid=100, ask=101)},
+        {"status": "success", "data": quote(current, bid=exit_bid, ask=exit_bid + 1)},
+    ]
+    report_path = tmp_path / "report.json"
+    bot = PaperLive(client, master, "2", report_path)
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, current)
+    assert bot.position["entry_price"] == 101
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][0]["gross_pnl"] == expected
+    assert bot.report["closed_trades"][0]["net_pnl"] is None
+    assert bot.report["live_orders_enabled"] is False
+    assert report_path.exists()
+    client.place_order.assert_not_called()
+
+
+def test_resume_preserves_open_position_and_realized_trades(tmp_path):
+    report_path = tmp_path / "report.json"
+    original = PaperLive(Mock(), pd.DataFrame(), "2", report_path)
+    original.position = {"security_id": "123", "entry_price": 101}
+    original.report["closed_trades"] = [{"gross_pnl": -25}]
+    original.report["realized_gross_pnl"] = -25
+    original.report["last_completed_candle"] = NOW.isoformat()
+    original.report["status"] = "OPEN_POSITION_UNPRICED"
+    original.persist()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    resumed = PaperLive(Mock(), pd.DataFrame(), "2", report_path, report)
+    assert resumed.position == original.position
+    assert resumed.report["realized_gross_pnl"] == -25
+    assert resumed.report["losing_trades"] == 1
+    assert resumed.report["status"] == "RUNNING"
+    assert resumed.last_candle == NOW
+    assert resumed.report["recovery_history"][0]["previous_status"] == "OPEN_POSITION_UNPRICED"
+    assert resumed.report["recovery_history"][0]["previous_owner_pid"] == os.getpid()
+
+
+def test_resumed_daily_loss_limit_prevents_new_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "MAX_DAILY_LOSS", 100)
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.report["realized_gross_pnl"] = -100
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+
+
+def test_session_window_waits_before_open_and_rejects_weekend_or_after_close(monkeypatch):
+    monkeypatch.setattr("paper_live.TRADING_END_TIME", "15:30")
+    before_open = NOW.replace(hour=8)
+    start, end = session_window(before_open)
+    assert start.hour == 9 and start.minute == 15
+    assert end.hour == 15 and end.minute == 30
+    with pytest.raises(RuntimeError, match="weekday"):
+        session_window(NOW.replace(day=29))
+    with pytest.raises(RuntimeError, match="close"):
+        session_window(NOW.replace(hour=15, minute=30))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+def test_running_legacy_session_is_not_started_twice(tmp_path, monkeypatch):
+    report_path = tmp_path / "paper_live_20261130_091500.json"
+    report_path.write_text(json.dumps({
+        "mode": "PAPER_LIVE_DATA", "started_at": NOW.isoformat(),
+        "status": "RUNNING", "open_position": None,
+    }), encoding="utf-8")
+    original = report_path.read_bytes()
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [123])
+    with pytest.raises(RuntimeError, match=r"123.*still active"):
+        existing_session(tmp_path, NOW.date())
+    with pytest.raises(RuntimeError, match=r"123.*still active"):
+        existing_session(tmp_path, NOW.date(), report_path)
+    assert report_path.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("status", ["RUNNING", "FINISHED", "OPEN_POSITION_UNPRICED", "ERROR"])
+def test_exited_legacy_session_recovers_without_overwriting(tmp_path, monkeypatch, requested, status):
+    report_path = tmp_path / "paper_live_20261130_091500.json"
+    report = {
+        "mode": "PAPER_LIVE_DATA", "started_at": NOW.isoformat(),
+        "status": status, "open_position": {"security_id": "123"},
+        "closed_trades": [{"gross_pnl": -25}], "realized_gross_pnl": -25,
+    }
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    original = report_path.read_bytes()
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    path, recovered = existing_session(
+        tmp_path, NOW.date(), report_path if requested else None
+    )
+    assert path == report_path
+    assert recovered == report
+    assert report_path.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+def test_running_owned_session_and_ambiguous_inspection_are_blocked(tmp_path, monkeypatch):
+    report_path = tmp_path / "paper_live_20261130_091500.json"
+    report_path.write_text(json.dumps({
+        "mode": "PAPER_LIVE_DATA", "started_at": NOW.isoformat(),
+        "status": "RUNNING", "owner_pid": 123, "open_position": None,
+    }), encoding="utf-8")
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [123])
+    with pytest.raises(RuntimeError, match="still active"):
+        existing_session(tmp_path, NOW.date())
+    def unknown():
+        raise RuntimeError("Unable to verify all Python processes")
+    monkeypatch.setattr(paper_live, "running_paper_processes", unknown)
+    with pytest.raises(RuntimeError, match="Unable to verify"):
+        existing_session(tmp_path, NOW.date())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+def test_active_runner_without_report_blocks_new_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [123])
+    with pytest.raises(RuntimeError, match="still active"):
+        existing_session(tmp_path, NOW.date())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+def test_resume_requires_the_unique_same_day_report(tmp_path, monkeypatch):
+    report_path = tmp_path / "paper_live_20261130_091500.json"
+    report_path.write_text(json.dumps({
+        "mode": "PAPER_LIVE_DATA", "started_at": NOW.isoformat(),
+        "status": "FINISHED", "open_position": None,
+    }), encoding="utf-8")
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    with pytest.raises(RuntimeError, match="unique current-day"):
+        existing_session(tmp_path, NOW.date(), tmp_path / "other.json")
+    assert existing_session(tmp_path, NOW.date(), report_path)[0] == report_path
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
+def test_process_probe_rejects_incomplete_or_failed_queries(monkeypatch):
+    monkeypatch.setattr(paper_live.subprocess, "run", lambda *args, **kwargs: Mock(stdout="UNKNOWN\n"))
+    with pytest.raises(RuntimeError, match="Unable to verify"):
+        paper_live.running_paper_processes()
+    def failure(*args, **kwargs):
+        raise subprocess.TimeoutExpired("powershell", 20)
+    monkeypatch.setattr(paper_live.subprocess, "run", failure)
+    with pytest.raises(RuntimeError, match="recovery blocked"):
+        paper_live.running_paper_processes()
+
+
+def test_previous_day_unpriced_position_blocks_new_session(tmp_path):
+    (tmp_path / "paper_live_previous.json").write_text(json.dumps({
+        "mode": "PAPER_LIVE_DATA",
+        "started_at": (NOW - timedelta(days=1)).isoformat(),
+        "status": "OPEN_POSITION_UNPRICED",
+        "open_position": {"security_id": "123"},
+    }), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unpriced open position"):
+        existing_session(tmp_path, NOW.date())
+
+
+def test_lock_prevents_a_second_process(tmp_path):
+    code = (
+        "from pathlib import Path; from paper_live import session_lock; "
+        f"lock=session_lock(Path({str(tmp_path)!r})); "
+        "lock.__enter__()"
+    )
+    with session_lock(tmp_path):
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=20
+        )
+    assert result.returncode != 0
+    assert "holds the lock" in result.stderr
+    with session_lock(tmp_path):
+        pass
+
+
+def test_entry_is_blocked_after_session_deadline(tmp_path):
+    bot = PaperLive(
+        Mock(), pd.DataFrame(), "2", tmp_path / "report.json",
+        entry_deadline=datetime.now(IST) - timedelta(seconds=1),
+    )
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+
+
+def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monkeypatch):
+    deadline = datetime.now(IST)
+    moments = iter([deadline - timedelta(seconds=1), deadline + timedelta(seconds=1)])
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(moments)
+
+    client = Mock()
+    client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
+    client.option_chain.return_value = {"status": "success", "data": {"data": {
+        "last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}},
+    }}}
+    master = pd.DataFrame([{
+        "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
+        "SEM_LOT_UNITS": "30",
+    }])
+    bot = PaperLive(client, master, "2", tmp_path / "report.json", entry_deadline=deadline)
+    bot.quote = Mock(return_value=(100, 101, deadline))
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
+    assert bot.position is None
+
+
+def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypatch):
+    clock = [NOW.replace(hour=9, minute=14, second=55)]
+    calls = []
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    class FakeContext:
+        def get_client_id(self):
+            return "client"
+
+        def get_access_token(self):
+            return "token"
+
+    class FakeBot:
+        def __init__(self, *args, **kwargs):
+            self.position = None
+            self.report = {}
+
+        def maybe_exit(self):
+            pass
+
+        def candles(self, now):
+            calls.append(("candle", now))
+
+        def persist(self):
+            pass
+
+    def profile(*args):
+        calls.append(("profile", clock[0]))
+        if sum(name == "profile" for name, _ in calls) == 1:
+            raise paper_live.TransientAuthError("temporary")
+        return {"dhanClientId": "client"}
+
+    def sleep(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
+    monkeypatch.setattr(paper_live, "get_dhan_context", FakeContext)
+    monkeypatch.setattr(paper_live, "verify_profile", profile)
+    monkeypatch.setattr(paper_live, "load_master", lambda: None)
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "dhanhq", lambda context: Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", FakeBot)
+    monkeypatch.setattr(paper_live.time, "sleep", sleep)
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
+    paper_live.main()
+    assert [name for name, _ in calls].count("profile") == 2
+    assert all(when.time() >= NOW.replace(hour=9, minute=15).time() for _, when in calls)
+    assert any(name == "candle" for name, _ in calls)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
+def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
+    source = Path(__file__).parents[1] / "run_trader.bat"
+    shutil.copyfile(source, tmp_path / "run_trader.bat")
+    (tmp_path / "py.cmd").write_text(
+        "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    result = subprocess.run(
+        [os.environ["COMSPEC"], "/d", "/c", "run_trader.bat"],
+        cwd=tmp_path, env=env, input="6\n\n", capture_output=True,
+        text=True, timeout=20,
+    )
+    assert "ARGS: -3.13 -u paper_live.py" in result.stdout
+    assert result.returncode == 7

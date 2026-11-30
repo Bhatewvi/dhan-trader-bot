@@ -143,6 +143,38 @@ DHAN_ACCESS_TOKEN=your_access_token
 python main.py
 ```
 
+**Live Dhan data with simulated orders:**
+```powershell
+python paper_live.py
+```
+
+This separate paper-only runner uses completed Bank Nifty futures candles for
+EMA/RSI and candle-derived session VWAP, and simulates Bank Nifty option
+entries and exits using the displayed ask and bid depth. It never submits
+broker orders. It requires a Dhan data subscription and valid credentials, and
+runs until the configured trading end time; use `--duration-minutes 5` for a
+bounded run. The futures-based strategy is different from the index strategy.
+It rejects incomplete session history, stale last-trade timestamps, and
+insufficient displayed liquidity.
+
+Session reports are written under `artifacts/`. They include losing as well as
+winning trades and gross simulated P&L. Quote depth timestamps, actual fills,
+brokerage, taxes and additional slippage are not verified or modeled, so net
+profitability is unknown. A position that cannot be priced at shutdown remains
+open in the report rather than being assigned a fabricated exit. Resume such a
+same-day session by starting the runner again. It restores the day's report,
+open position, and realized loss limit. It waits until 09:15 IST if started
+before the open, and rejects weekends or starts after the configured close.
+The runner does not know the exchange holiday calendar: missing or stale data
+blocks entries. An OS lock prevents concurrent new runners. On Windows, the
+runner also checks for older paper processes before recovering their reports;
+if a process is active or cannot be inspected, recovery is blocked. Avoid
+starting older versions concurrently: they do not participate in the lock.
+Recovery preserves the existing report and records its previous status and
+owner in `recovery_history`. Previous-day unpriced positions or multiple
+same-day reports require manual reconciliation; they are never silently
+discarded.
+
 **Live Trading Mode (not validated; do not use):**
 ```bash
 python main.py --live
@@ -157,6 +189,16 @@ python main.py --test-connection
 ```
 
 ## ⚙️ Configuration
+
+### Windows launcher
+
+Run `run_trader.bat` and select **6. PAPER LIVE DATA** for the Dhan-data
+simulation. The default close is 15:30 IST (`TRADING_END_TIME`); keep the
+window open and the computer awake. Other menu choices run the original mock
+paper flow, paper wind-down, live mode, API connection test, or test suite.
+
+Live mode still requires the explicit `LIVE` confirmation and all fail-closed
+environment guards. The launcher never enables live guards automatically.
 
 ### Runtime modes via `.env`
 
