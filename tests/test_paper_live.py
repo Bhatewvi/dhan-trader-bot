@@ -21,6 +21,19 @@ import config
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
 
 
+@pytest.fixture(autouse=True)
+def default_paper_controls(monkeypatch):
+    """Pin opt-in controls to their defaults so a local .env cannot leak into tests."""
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
+
+
 def historical(count=18):
     start = NOW.replace(hour=9, minute=15)
     return {

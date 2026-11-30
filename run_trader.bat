@@ -26,9 +26,10 @@ echo 4. Test Dhan API connection
 echo 5. Run full test suite
 echo 6. PAPER LIVE DATA - simulated options using Dhan data until 15:30 IST
 echo 7. Restart PAPER LIVE DATA - force-stop verified runners and resume
+echo 8. LIVE READINESS CHECK - read-only validation, no orders placed
 echo.
 
-set /p choice="Select mode [1-7]: "
+set /p choice="Select mode [1-8]: "
 
 if "%choice%"=="1" goto paper
 if "%choice%"=="2" goto paper_end
@@ -37,6 +38,7 @@ if "%choice%"=="4" goto test_connection
 if "%choice%"=="5" goto tests
 if "%choice%"=="6" goto paper_live
 if "%choice%"=="7" goto restart_paper_live
+if "%choice%"=="8" goto live_readiness
 
 echo [ERROR] Invalid selection.
 pause
@@ -126,6 +128,17 @@ if "%PYTHON%"==".venv\Scripts\python.exe" (
     "%PYTHON%" -u "%~dp0paper_live.py" --restart
 ) else (
     py -3.13 -u "%~dp0paper_live.py" --restart
+)
+goto finish
+
+:live_readiness
+echo.
+echo [READINESS] Read-only live readiness validation. No orders are placed.
+echo Guards are never changed by this check; enabling LIVE is a manual .env step.
+if "%PYTHON%"==".venv\Scripts\python.exe" (
+    "%PYTHON%" -u "%~dp0live_readiness.py"
+) else (
+    py -3.13 -u "%~dp0live_readiness.py"
 )
 goto finish
 

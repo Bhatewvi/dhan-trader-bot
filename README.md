@@ -253,6 +253,14 @@ older invocation using a relative script path.
 Live mode still requires the explicit `LIVE` confirmation and all fail-closed
 environment guards. The launcher never enables live guards automatically.
 
+Select **8. LIVE READINESS CHECK** for a read-only validation of credentials,
+profile match, funds and order-list API access, instrument master, and a
+futures quote. It never places, modifies, or cancels orders and never changes
+any guard. Real order placement, live WebSocket feed stability, and
+order-guard behavior under real executions remain `UNVERIFIED` until a human
+deliberately enables every `.env` guard and authorizes a real order; this
+check cannot and does not certify profitability.
+
 Select **7. Restart PAPER LIVE DATA** and type `RESTART` to force-stop verified
 runners for this script and resume the saved same-day paper report. From CMD
 in the project directory, the equivalent is:
