@@ -198,6 +198,23 @@ New trades record the observed best bid, best ask, spread and local quote
 observation time and entry-filter settings; these are not exchange depth-update
 timestamps.
 
+LTT and spread rejections produce `PAPER_QUOTE_REJECTED` JSON warnings in the
+console and application log (`logs/trading.log` by default, overridable with
+`LOG_FILE`). Records include the security ID, order/option side and strike
+when known, observed LTT, IST reference time, signed LTT age, future delta,
+displayed bid/ask, spread in points/bps, and applicable limits. Missing data
+is labeled `MISSING`/`NOT_OBSERVED`; uncomputable or malformed values are
+`UNVERIFIED`, not guessed. Only selected fields are logged, never full API
+responses or credentials.
+
+Repeated rejections for the same security ID, order side and reason are logged
+at most once per 60 seconds; the next emitted record counts suppressed repeats.
+All rejected quotes still fail validation, including exit quotes with invalid
+LTTs. The spread cap remains entry-only. No extra API calls are made. Tests
+redirect the application log to a temporary file before importing the bot.
+Already-running processes will retain their old logging until a later restart;
+editing these files does not hot-reload or restart them.
+
 Two further opt-in entry refinements (also disabled by default):
 
 ```text

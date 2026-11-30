@@ -69,6 +69,7 @@ def test_completed_candles_exclude_current_and_require_full_session():
 
 def test_quote_requires_recent_trade_and_sufficient_displayed_liquidity():
     assert executable_quote(quote(NOW), "123", 60, NOW)[:2] == (100, 101)
+    assert executable_quote(quote(NOW - timedelta(seconds=30)), "123", 60, NOW)[:2] == (100, 101)
     with pytest.raises(ValueError, match="stale"):
         executable_quote(quote(NOW - timedelta(seconds=31)), "123", 60, NOW)
     with pytest.raises(ValueError, match="liquidity"):
@@ -106,6 +107,137 @@ def test_spread_filter_applies_to_entries_not_protective_exits(monkeypatch):
     assert executable_quote(payload, "123", 60, NOW, "buy")[1] == 101
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
     assert executable_quote(payload, "123", 60, NOW, "buy")[1] == 101
+
+
+@pytest.mark.parametrize(("kind", "reason", "age"), [
+    ("stale", "LTT_STALE", 31),
+    ("future", "LTT_FUTURE", -1),
+    ("missing", "LTT_MISSING", "UNVERIFIED"),
+    ("invalid", "LTT_INVALID", "UNVERIFIED"),
+])
+def test_ltt_rejections_include_observed_quote_context(kind, reason, age):
+    observed = NOW + timedelta(seconds=1) if kind == "future" else NOW - timedelta(seconds=31)
+    payload = quote(observed)
+    item = payload["data"]["NSE_FNO"]["123"]
+    if kind == "missing":
+        del item["last_trade_time"]
+    if kind == "invalid":
+        item["last_trade_time"] = "untrusted-value-that-must-not-be-logged"
+    with pytest.raises(paper_live.QuoteRejection) as caught:
+        executable_quote(payload, "123", 60, NOW, "buy")
+    error = caught.value
+    assert error.reason == reason
+    assert error.context["security_id"] == "123"
+    assert error.context["order_side"] == "buy"
+    assert error.context["local_time_ist"] == NOW.isoformat()
+    assert error.context["ltt_age_seconds"] == age
+    expected_future = 1 if kind == "future" else 0 if kind == "stale" else "UNVERIFIED"
+    assert error.context["future_delta_seconds"] == expected_future
+    expected_ltt = (
+        "MISSING" if kind == "missing" else
+        "UNVERIFIED" if kind == "invalid" else observed.isoformat()
+    )
+    assert error.context["observed_ltt"] == expected_ltt
+    assert error.context["bid"] == 100
+    assert error.context["ask"] == 101
+    assert error.context["spread_points"] == 1
+    assert error.context["spread_bps"] == pytest.approx(99.5025)
+    assert error.context["max_spread_bps"] == 0
+    assert error.context["max_ltt_age_seconds"] == 30
+    assert "untrusted-value" not in json.dumps(error.context)
+
+
+def test_spread_rejection_includes_ltt_age_and_spread_limit(monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 25)
+    with pytest.raises(paper_live.QuoteRejection, match="spread") as caught:
+        executable_quote(quote(NOW), "123", 60, NOW, "buy")
+    error = caught.value
+    assert error.reason == "SPREAD_LIMIT"
+    assert error.context["security_id"] == "123"
+    assert error.context["observed_ltt"] == NOW.isoformat()
+    assert error.context["local_time_ist"] == NOW.isoformat()
+    assert error.context["ltt_age_seconds"] == 0
+    assert error.context["spread_points"] == 1
+    assert error.context["spread_bps"] == pytest.approx(99.5025)
+    assert error.context["max_spread_bps"] == 25
+
+
+def test_stale_rejection_labels_missing_depth_without_fabricated_prices():
+    payload = quote(NOW - timedelta(seconds=31))
+    payload["data"]["NSE_FNO"]["123"]["depth"] = {}
+    with pytest.raises(paper_live.QuoteRejection) as caught:
+        executable_quote(payload, "123", 60, NOW, "buy")
+    assert caught.value.context["bid"] == "NOT_OBSERVED"
+    assert caught.value.context["ask"] == "NOT_OBSERVED"
+    assert caught.value.context["spread_points"] == "UNVERIFIED"
+    assert caught.value.context["spread_bps"] == "UNVERIFIED"
+
+
+def test_entry_rejection_logs_structured_context_without_changing_guards(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 25)
+    bot = make_entry_bot(tmp_path)
+    original_report = bot.report_path.read_bytes()
+    guard_names = (
+        "TRADING_MODE", "PAPER_TRADING", "LIVE_TRADING_MODE", "ALLOW_LIVE_ORDERS",
+        "LIVE_FEED_VALIDATED", "LIVE_ORDER_GUARD_VALIDATED",
+    )
+    original_guards = {name: getattr(config, name) for name in guard_names}
+    with pytest.raises(ValueError, match="spread"):
+        bot.maybe_enter(LONG_SIGNAL, NOW)
+    records = [record for record in caplog.records if "PAPER_QUOTE_REJECTED " in record.message]
+    assert len(records) == 1
+    context = json.loads(records[0].message.split("PAPER_QUOTE_REJECTED ", 1)[1])
+    assert context["security_id"] == "123"
+    assert context["option_side"] == "CE"
+    assert context["strike"] == 64000
+    assert context["reason"] == "SPREAD_LIMIT"
+    assert context["ltt_age_seconds"] >= 0
+    assert context["max_spread_bps"] == 25
+    assert context["suppressed_repeats"] == 0
+    assert {name: getattr(config, name) for name in guard_names} == original_guards
+    assert bot.position is None
+    assert bot.report["live_orders_enabled"] is False
+    assert bot.report_path.read_bytes() == original_report
+    bot.client.place_order.assert_not_called()
+
+
+def test_quote_rejection_logs_are_throttled_but_each_quote_still_rejected(
+    tmp_path, monkeypatch, caplog
+):
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.request_data = Mock(return_value=quote(NOW - timedelta(seconds=31)))
+    elapsed = [0]
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: elapsed[0])
+
+    def reject():
+        with pytest.raises(paper_live.QuoteRejection):
+            bot.quote("123", 60, "buy")
+
+    reject()
+    elapsed[0] = 15
+    reject()
+    elapsed[0] = 30
+    reject()
+    records = [record for record in caplog.records if "PAPER_QUOTE_REJECTED " in record.message]
+    assert len(records) == 1
+    elapsed[0] = 60
+    reject()
+    records = [record for record in caplog.records if "PAPER_QUOTE_REJECTED " in record.message]
+    assert len(records) == 2
+    context = json.loads(records[-1].message.split("PAPER_QUOTE_REJECTED ", 1)[1])
+    assert context["suppressed_repeats"] == 2
+    assert bot.request_data.call_count == 4
+    assert context["option_side"] == "NOT_OBSERVED"
+    assert context["strike"] == "NOT_OBSERVED"
+    bot.request_data.return_value = quote(datetime.now(IST) + timedelta(seconds=5))
+    reject()
+    records = [record for record in caplog.records if "PAPER_QUOTE_REJECTED " in record.message]
+    assert len(records) == 3
+    assert json.loads(records[-1].message.split("PAPER_QUOTE_REJECTED ", 1)[1])["reason"] == "LTT_FUTURE"
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
 
 
 @pytest.mark.parametrize(("name", "value", "integer"), [

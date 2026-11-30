@@ -40,12 +40,14 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
+from utils import logger
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 INDEX_ID = 25
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
+QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
 REPORT_DIR = Path(__file__).resolve().parent / "artifacts"
 
 
@@ -350,6 +352,63 @@ def completed_candles(data, now):
     })
 
 
+class QuoteRejection(ValueError):
+    def __init__(self, reason: str, message: str, context: dict[str, str | float]):
+        super().__init__(message)
+        self.reason = reason
+        self.context = context
+
+
+def quote_rejection_context(item, security_id, side, now, trade_time=None):
+    def displayed_price(book_side):
+        depth = item.get("depth")
+        if not isinstance(depth, dict) or book_side not in depth:
+            return "NOT_OBSERVED"
+        levels = depth[book_side]
+        if not isinstance(levels, list):
+            return "UNVERIFIED"
+        try:
+            for level in levels:
+                available = float(level["quantity"])
+                if not math.isfinite(available) or available < 0:
+                    return "UNVERIFIED"
+                if not available:
+                    continue
+                price = float(level["price"])
+                return price if math.isfinite(price) and price > 0 else "UNVERIFIED"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return "UNVERIFIED"
+        return "NOT_OBSERVED"
+
+    bid, ask = displayed_price("buy"), displayed_price("sell")
+    spread_points = spread_bps = "UNVERIFIED"
+    if isinstance(bid, float) and isinstance(ask, float) and ask >= bid:
+        spread_points = round(ask - bid, 6)
+        spread_bps = round((ask - bid) / ((ask + bid) / 2) * 10000, 4)
+    observed_ltt = "UNVERIFIED" if item.get("last_trade_time") else "MISSING"
+    age = "UNVERIFIED"
+    future_delta = "UNVERIFIED"
+    if trade_time is not None:
+        observed_ltt = trade_time.isoformat()
+        age = round((now - trade_time).total_seconds(), 6)
+        future_delta = max(0.0, -age)
+    return {
+        "security_id": str(security_id) if re.fullmatch(r"[0-9]{1,20}", str(security_id)) else "UNVERIFIED",
+        "order_side": side if side is not None else "NOT_OBSERVED",
+        "observed_ltt": observed_ltt,
+        "local_time_ist": now.astimezone(IST).isoformat(),
+        "ltt_age_seconds": age,
+        "future_delta_seconds": future_delta,
+        "min_ltt_age_seconds": 0,
+        "max_ltt_age_seconds": MAX_QUOTE_AGE_SECONDS,
+        "bid": bid,
+        "ask": ask,
+        "spread_points": spread_points,
+        "spread_bps": spread_bps,
+        "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+    }
+
+
 def executable_quote(payload, security_id, quantity, now, side=None, details=None):
     if quantity <= 0:
         raise ValueError("Invalid option quantity")
@@ -357,16 +416,32 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
         raise ValueError("Invalid order side")
     try:
         item = payload["data"]["NSE_FNO"][str(security_id)]
+        if not isinstance(item, dict):
+            raise TypeError("Invalid option quote")
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid option quote or market depth") from error
+    try:
         trade_time = datetime.strptime(
             item["last_trade_time"], "%d/%m/%Y %H:%M:%S"
         ).replace(tzinfo=IST)
-        buys = item["depth"]["buy"]
-        sells = item["depth"]["sell"]
-    except (KeyError, IndexError, TypeError, ValueError) as error:
-        raise ValueError("Invalid option quote or market depth") from error
+    except (KeyError, TypeError, ValueError):
+        reason = "LTT_INVALID" if item.get("last_trade_time") else "LTT_MISSING"
+        raise QuoteRejection(
+            reason, "Option last-trade timestamp is missing or invalid",
+            quote_rejection_context(item, security_id, side, now),
+        ) from None
     age = (now - trade_time).total_seconds()
     if not 0 <= age <= MAX_QUOTE_AGE_SECONDS:
-        raise ValueError("Option last-trade timestamp is stale or future-dated")
+        raise QuoteRejection(
+            "LTT_FUTURE" if age < 0 else "LTT_STALE",
+            "Option last-trade timestamp is stale or future-dated",
+            quote_rejection_context(item, security_id, side, now, trade_time),
+        )
+    try:
+        buys = item["depth"]["buy"]
+        sells = item["depth"]["sell"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid option quote or market depth") from error
 
     def depth_price(levels, descending, required):
         remaining, total, best, previous = required, 0.0, None, None
@@ -402,7 +477,11 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
         raise ValueError("Invalid or crossed option market")
     spread_bps = (best_ask - best_bid) / ((best_ask + best_bid) / 2) * 10000
     if side == "buy" and PAPER_LIVE_MAX_SPREAD_BPS and spread_bps > PAPER_LIVE_MAX_SPREAD_BPS:
-        raise ValueError(f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)")
+        raise QuoteRejection(
+            "SPREAD_LIMIT",
+            f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
+            quote_rejection_context(item, security_id, side, now, trade_time),
+        )
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
@@ -466,6 +545,7 @@ class PaperLive:
                  entry_deadline=None):
         self.client = client
         self._request_times = {}
+        self._quote_rejection_logs = {}
         self._expiries = None
         self.master = master
         self.future = future
@@ -541,9 +621,35 @@ class PaperLive:
                 print(f"Dhan rate limited; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
 
-    def quote(self, security_id, quantity, side, details=None):
+    def log_quote_rejection(self, error, option_side=None, strike=None):
+        key = (error.context["security_id"], error.context["order_side"], error.reason)
+        now = time.monotonic()
+        previous, suppressed = self._quote_rejection_logs.get(key, (float("-inf"), 0))
+        if now - previous < QUOTE_REJECTION_LOG_INTERVAL_SECONDS:
+            self._quote_rejection_logs[key] = (previous, suppressed + 1)
+            return
+        context = {
+            "reason": error.reason, **error.context,
+            "option_side": option_side if option_side in ("CE", "PE") else "NOT_OBSERVED",
+            "strike": (
+                strike if isinstance(strike, (int, float)) and math.isfinite(strike)
+                and strike > 0 else "NOT_OBSERVED"
+            ),
+            "suppressed_repeats": suppressed,
+        }
+        logger.warning(
+            "PAPER_QUOTE_REJECTED %s",
+            json.dumps(context, separators=(",", ":"), allow_nan=False),
+        )
+        self._quote_rejection_logs[key] = (now, 0)
+
+    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None):
         data = self.request_data("quote", self.client.quote_data, {"NSE_FNO": [int(security_id)]})
-        return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+        try:
+            return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+        except QuoteRejection as error:
+            self.log_quote_rejection(error, option_side, strike)
+            raise
 
     def entry_window_open(self, now):
         current = now.astimezone(IST).time()
@@ -622,7 +728,10 @@ class PaperLive:
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
         quote_details = {}
-        _, ask, trade_time = self.quote(security_id, quantity, "buy", quote_details)
+        _, ask, trade_time = self.quote(
+            security_id, quantity, "buy", quote_details,
+            option_side=side.upper(), strike=float(strike),
+        )
         entry_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
                 or not self.entry_window_open(entry_now)):
@@ -664,7 +773,10 @@ class PaperLive:
             return
         position = self.position
         quote_details = {}
-        bid, _, trade_time = self.quote(position["security_id"], position["quantity"], "sell", quote_details)
+        bid, _, trade_time = self.quote(
+            position["security_id"], position["quantity"], "sell", quote_details,
+            option_side=position.get("side"), strike=position.get("strike"),
+        )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
         reason = force_reason
@@ -786,7 +898,9 @@ def main():
                         next_candle_check = time.monotonic() + 15
                         bot.candles(datetime.now(IST))
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
-                    print(f"Market data unavailable: {type(error).__name__}: {error}", flush=True)
+                    # quote() already logs these rejections with repeat suppression.
+                    if not isinstance(error, QuoteRejection):
+                        print(f"Market data unavailable: {type(error).__name__}: {error}", flush=True)
                 time.sleep(min(5, max(0, (deadline - datetime.now(IST)).total_seconds())))
         except Exception:
             failed = True
