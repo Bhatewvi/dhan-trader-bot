@@ -248,6 +248,19 @@ futures-point ATR is applied directly to the option premium without a delta
 adjustment (an unmodeled approximation). Exits are never blocked by either
 control, and indicator math is unchanged.
 
+For BANKNIFTY, PAPER LIVE DATA also supports a configurable bid-based
+step-trailing stop. By default it arms at +25 option points and initially
+protects +20 points; each additional +5-point peak raises the floor by +5,
+through the existing target. `PAPER_LIVE_TRAILING_STOP_ENABLED=false`
+prevents new trails and preserves an already-armed floor on an open position.
+For a position without an armed trail, the original initial stop remains.
+Activation and step
+sizes can be set with `PAPER_LIVE_TRAILING_ACTIVATION_POINTS` and
+`PAPER_LIVE_TRAILING_STEP_POINTS`; activation must be at least one step.
+Trail arm, step, and exit events are written as structured `PAPER_TRAIL_*`
+records. The existing target, max-hold, daily cutoff, and paper-only order
+guard remain in force.
+
 The runner spaces quote, historical-data and option-chain requests and retries
 `RL001` with backoff; it caches the expiry list, not executable quotes. These
 limits are process-local, not account-wide: other clients can still exhaust

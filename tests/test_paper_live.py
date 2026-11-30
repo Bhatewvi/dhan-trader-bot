@@ -109,6 +109,9 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_ACTIVATION_POINTS", 25.0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STEP_POINTS", 5.0)
     monkeypatch.setattr(paper_live, "NUM_LOTS", 2)
 
 
@@ -345,6 +348,21 @@ def test_atr_multipliers_must_be_enabled_together(monkeypatch):
     assert config._paper_atr_multipliers() == (1.5, 3.0)
 
 
+def test_paper_live_trailing_settings_require_valid_positive_steps(monkeypatch):
+    monkeypatch.setenv("PAPER_LIVE_TRAILING_ACTIVATION_POINTS", "25")
+    monkeypatch.setenv("PAPER_LIVE_TRAILING_STEP_POINTS", "5")
+    assert config._paper_live_trailing_settings() == (25.0, 5.0)
+
+    monkeypatch.setenv("PAPER_LIVE_TRAILING_ACTIVATION_POINTS", "0")
+    with pytest.raises(ValueError, match="activation and step"):
+        config._paper_live_trailing_settings()
+
+    monkeypatch.setenv("PAPER_LIVE_TRAILING_ACTIVATION_POINTS", "4")
+    monkeypatch.setenv("PAPER_LIVE_TRAILING_STEP_POINTS", "5")
+    with pytest.raises(ValueError, match="activation must be at least one step"):
+        config._paper_live_trailing_settings()
+
+
 def test_latest_atr_requires_warmup_and_averages_true_range():
     frame = completed_candles(historical(), NOW)
     assert paper_live.latest_atr(frame) == pytest.approx(3.0)
@@ -354,7 +372,8 @@ def test_latest_atr_requires_warmup_and_averages_true_range():
 def make_entry_bot(tmp_path, atr=None):
     master = pd.DataFrame([{
         "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
-        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "NIFTY-OPT",
+        "SEM_SMST_SECURITY_ID": "123",
+        "SEM_TRADING_SYMBOL": f"{paper_live.INDEX_SYMBOL}-OPT",
         "SEM_LOT_UNITS": "65",
     }])
     client = Mock()
@@ -372,6 +391,17 @@ def make_entry_bot(tmp_path, atr=None):
         ),
     }
     return PaperLive(client, master, "2", tmp_path / "report.json")
+
+
+def make_open_banknifty_position(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "BANKNIFTY")
+    monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
+    monkeypatch.setattr(paper_live, "TARGET_POINTS", 40.0)
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 30)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is not None
+    return bot
 
 
 LONG_SIGNAL = {"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}
@@ -646,6 +676,223 @@ def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bi
     assert bot.report["live_orders_enabled"] is False
     assert report_path.exists()
     client.place_order.assert_not_called()
+
+
+def test_banknifty_trail_arms_and_steps_from_option_bid_without_downward_ratchet(
+    tmp_path, monkeypatch, caplog
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    position = bot.position
+    assert position["entry_price"] == 101
+    assert position["quantity"] == 130
+    assert position["lot_size"] == 65
+    assert position["lots"] == 2
+
+    bot.quote = Mock(return_value=(125.99, 126.99, NOW))
+    bot.maybe_exit()
+    assert bot.position is position
+    assert "trailing_stop_price" not in position
+
+    bot.quote.return_value = (126, 127, NOW)
+    bot.maybe_exit()
+    assert position["trailing_stop_price"] == pytest.approx(121)
+    assert position["trailing_step_count"] == 0
+
+    bot.quote.return_value = (131, 132, NOW)
+    bot.maybe_exit()
+    assert position["trailing_stop_price"] == pytest.approx(126)
+    assert position["trailing_step_count"] == 1
+
+    bot.quote.return_value = (136, 137, NOW)
+    bot.maybe_exit()
+    assert position["trailing_stop_price"] == pytest.approx(131)
+    assert position["trailing_step_count"] == 2
+
+    bot.quote.return_value = (133, 134, NOW)
+    bot.maybe_exit()
+    assert bot.position is position
+    assert position["trailing_stop_price"] == pytest.approx(131)
+
+    saved_report = json.loads(bot.report_path.read_text(encoding="utf-8"))
+    resumed = PaperLive(
+        Mock(), bot.master, "2", bot.report_path, saved_report
+    )
+    resumed.quote = Mock(return_value=(132, 133, NOW))
+    resumed.maybe_exit()
+    assert resumed.position["trailing_stop_price"] == pytest.approx(131)
+
+    resumed.quote.return_value = (131, 132, NOW)
+    resumed.maybe_exit()
+    trade = resumed.report["closed_trades"][-1]
+    assert trade["exit_reason"] == "TRAILING_STOP"
+    assert trade["exit_price"] == pytest.approx(131)
+    assert resumed.position is None
+
+    events = [
+        record.message.split(" ", 1)[0]
+        for record in caplog.records
+        if record.message.startswith("PAPER_TRAIL_")
+    ]
+    assert events == [
+        "PAPER_TRAIL_ARMED",
+        "PAPER_TRAIL_STEP_UP",
+        "PAPER_TRAIL_STEP_UP",
+        "PAPER_TRAIL_EXIT",
+    ]
+    trail_contexts = {
+        record.message.split(" ", 1)[0]: json.loads(record.message.split(" ", 1)[1])
+        for record in caplog.records
+        if record.message.startswith("PAPER_TRAIL_ARMED ")
+    }
+    arm_context = trail_contexts["PAPER_TRAIL_ARMED"]
+    assert arm_context["trigger_price"] == 126
+    assert arm_context["trailing_stop_price"] == 121
+    step_contexts = [
+        json.loads(record.message.split(" ", 1)[1])
+        for record in caplog.records
+        if record.message.startswith("PAPER_TRAIL_STEP_UP ")
+    ]
+    assert [context["threshold_points"] for context in step_contexts] == [30, 35]
+    assert [context["trailing_stop_price"] for context in step_contexts] == [126, 131]
+    exit_record = next(
+        record for record in caplog.records
+        if record.message.startswith("PAPER_TRAIL_EXIT ")
+    )
+    context = json.loads(exit_record.message.split(" ", 1)[1])
+    assert context["entry_price"] == 101
+    assert context["peak_price"] == 136
+    assert context["trigger_price"] == 131
+    assert context["trailing_stop_price"] == 131
+    assert context["observed_bid"] == 131
+    assert context["exit_price"] == 131
+    assert context["exit_points"] == 30
+    assert context["quantity"] == 130
+    assert context["lot_size"] == 65
+    assert context["lots"] == 2
+    assert context["timestamp"]
+    assert resumed.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+    resumed.client.place_order.assert_not_called()
+
+
+def test_banknifty_trail_catches_up_when_bid_skips_multiple_steps(
+    tmp_path, monkeypatch, caplog
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    bot.quote = Mock(return_value=(136, 137, NOW))
+    bot.maybe_exit()
+
+    assert bot.position["trailing_stop_price"] == pytest.approx(131)
+    events = [
+        record.message.split(" ", 1)[0]
+        for record in caplog.records
+        if record.message.startswith("PAPER_TRAIL_")
+    ]
+    assert events == [
+        "PAPER_TRAIL_ARMED",
+        "PAPER_TRAIL_STEP_UP",
+        "PAPER_TRAIL_STEP_UP",
+    ]
+    bot.client.place_order.assert_not_called()
+
+
+def test_banknifty_initial_stop_remains_active_before_trail_arms(
+    tmp_path, monkeypatch
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    bot.quote = Mock(return_value=(81, 82, NOW))
+    bot.maybe_exit()
+
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "STOP_LOSS"
+    assert bot.report["closed_trades"][-1]["exit_price"] == pytest.approx(81)
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
+
+
+def test_banknifty_trail_target_exits_at_plus_40_points(
+    tmp_path, monkeypatch
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    bot.quote = Mock(return_value=(141, 142, NOW))
+    bot.maybe_exit()
+
+    trade = bot.report["closed_trades"][-1]
+    assert trade["exit_reason"] == "TARGET"
+    assert trade["exit_price"] == pytest.approx(141)
+    assert trade["exit_price"] - trade["entry_price"] == pytest.approx(40)
+    assert bot.position is None
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("exit_time", "expected_reason"),
+    [
+        (NOW + timedelta(minutes=31), "MAX_HOLD"),
+        (NOW.replace(hour=15, minute=0), "DAILY_CUTOFF"),
+    ],
+)
+def test_banknifty_trail_preserves_max_hold_and_cutoff_exits(
+    tmp_path, monkeypatch, exit_time, expected_reason
+):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+
+    class ExitDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (
+                exit_time.astimezone(tz)
+                if tz is not None else exit_time.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(paper_live, "datetime", ExitDatetime)
+    bot.quote = Mock(return_value=(101, 102, exit_time))
+    bot.maybe_exit()
+
+    assert bot.report["closed_trades"][-1]["exit_reason"] == expected_reason
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("index_symbol", "trail_enabled"),
+    [("BANKNIFTY", False), ("NIFTY", True)],
+)
+def test_trail_off_or_non_banknifty_preserves_initial_stop(
+    tmp_path, monkeypatch, index_symbol, trail_enabled
+):
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", index_symbol)
+    monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
+    monkeypatch.setattr(paper_live, "TARGET_POINTS", 40.0)
+    monkeypatch.setattr(
+        paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", trail_enabled
+    )
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    initial_stop = bot.position["stop_loss"]
+    bot.quote = Mock(return_value=(131, 132, NOW))
+    bot.maybe_exit()
+
+    assert bot.position is not None
+    assert bot.position["stop_loss"] == initial_stop
+    assert "trailing_stop_price" not in bot.position
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_disabling_trail_preserves_an_already_armed_floor(tmp_path, monkeypatch):
+    bot = make_open_banknifty_position(tmp_path, monkeypatch)
+    bot.quote = Mock(return_value=(126, 127, NOW))
+    bot.maybe_exit()
+    assert bot.position["trailing_stop_price"] == pytest.approx(121)
+
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STOP_ENABLED", False)
+    bot.quote.return_value = (121, 122, NOW)
+    bot.maybe_exit()
+
+    assert bot.position is None
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "TRAILING_STOP"
+    bot.client.place_order.assert_not_called()
 
 
 def test_resume_preserves_open_position_and_realized_trades(tmp_path):

@@ -220,8 +220,8 @@ MAX_DAILY_LOSS = _env_float("MAX_DAILY_LOSS", 5000.0)
 MAX_POSITIONS = _env_int("MAX_POSITIONS", 1)
 
 # Optional paper-live entry controls. Zero or an empty time disables each filter.
-def _paper_nonnegative(name: str, integer: bool = False):
-    raw = os.getenv(name, "0").strip()
+def _paper_nonnegative(name: str, integer: bool = False, default=0):
+    raw = os.getenv(name, str(default)).strip()
     try:
         value = int(raw) if integer else float(raw)
     except ValueError as error:
@@ -265,6 +265,28 @@ PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
     "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
 )
 PAPER_LIVE_ATR_STOP_MULTIPLIER, PAPER_LIVE_ATR_TARGET_MULTIPLIER = _paper_atr_multipliers()
+PAPER_LIVE_TRAILING_STOP_ENABLED = _env_bool(
+    "PAPER_LIVE_TRAILING_STOP_ENABLED", True
+)
+
+
+def _paper_live_trailing_settings():
+    activation = _paper_nonnegative(
+        "PAPER_LIVE_TRAILING_ACTIVATION_POINTS", default=25.0
+    )
+    step = _paper_nonnegative("PAPER_LIVE_TRAILING_STEP_POINTS", default=5.0)
+    if activation <= 0 or step <= 0 or activation < step:
+        raise ValueError(
+            "PAPER LIVE trailing activation and step must be positive, "
+            "and activation must be at least one step"
+        )
+    return activation, step
+
+
+(
+    PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+    PAPER_LIVE_TRAILING_STEP_POINTS,
+) = _paper_live_trailing_settings()
 PAPER_LIVE_ENTRY_START_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
 PAPER_LIVE_ENTRY_END_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_END_TIME")
 if (

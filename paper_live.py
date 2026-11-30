@@ -36,6 +36,9 @@ from config import (
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
+    PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+    PAPER_LIVE_TRAILING_STEP_POINTS,
+    PAPER_LIVE_TRAILING_STOP_ENABLED,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     STOP_LOSS_POINTS,
@@ -573,6 +576,11 @@ def signal_side(indicators):
     return None
 
 
+def _is_banknifty_symbol(symbol):
+    normalized = re.sub(r"[^A-Z0-9]", "", str(symbol).upper())
+    return normalized in {"BANKNIFTY", "NIFTYBANK"}
+
+
 def latest_atr(frame, period=14):
     """Average true range of completed futures candles; None when unavailable."""
     if len(frame) < period + 1:
@@ -731,6 +739,109 @@ class PaperLive:
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
         )
 
+    def banknifty_trailing_enabled(self):
+        symbol = self.report.get("index_symbol", INDEX_SYMBOL)
+        return (
+            PAPER_LIVE_TRAILING_STOP_ENABLED
+            and _is_banknifty_symbol(symbol)
+        )
+
+    def log_trailing_event(
+        self, event, position, now, trigger_price, observed_bid,
+        peak_price, trailing_stop_price, threshold_points=None, exit_price=None,
+    ):
+        entry_price = float(position["entry_price"])
+        payload = {
+            "event": f"PAPER_TRAIL_{event}",
+            "reason": {
+                "ARMED": "TRAIL_ARMED",
+                "STEP_UP": "TRAIL_STEP_UP",
+                "EXIT": "TRAILING_STOP",
+            }[event],
+            "timestamp": now.astimezone(IST).isoformat(),
+            "index_symbol": self.report.get("index_symbol", INDEX_SYMBOL),
+            "security_id": str(position["security_id"]),
+            "option_side": position.get("side", "NOT_OBSERVED"),
+            "strike": position.get("strike", "NOT_OBSERVED"),
+            "entry_price": round(entry_price, 4),
+            "peak_price": round(peak_price, 4),
+            "peak_points": round(peak_price - entry_price, 4),
+            "trigger_price": round(trigger_price, 4),
+            "threshold_points": threshold_points,
+            "observed_bid": round(observed_bid, 4),
+            "trailing_stop_price": round(trailing_stop_price, 4),
+            "trailing_stop_points": round(trailing_stop_price - entry_price, 4),
+            "exit_price": round(exit_price, 4) if exit_price is not None else None,
+            "exit_points": (
+                round(exit_price - entry_price, 4) if exit_price is not None else None
+            ),
+            "quantity": position.get("quantity", "NOT_OBSERVED"),
+            "lot_size": position.get("lot_size", "NOT_OBSERVED"),
+            "lots": position.get("lots", "NOT_OBSERVED"),
+        }
+        logger.info(
+            "PAPER_TRAIL_%s %s",
+            event,
+            json.dumps(payload, separators=(",", ":"), allow_nan=False),
+        )
+
+    def update_trailing_stop(self, position, bid, now):
+        symbol = self.report.get("index_symbol", INDEX_SYMBOL)
+        if not _is_banknifty_symbol(symbol):
+            return None
+        if not PAPER_LIVE_TRAILING_STOP_ENABLED:
+            return position.get("trailing_stop_price")
+
+        entry_price = float(position["entry_price"])
+        activation = PAPER_LIVE_TRAILING_ACTIVATION_POINTS
+        step = PAPER_LIVE_TRAILING_STEP_POINTS
+        initial_trail_points = activation - step
+        peak_price = max(
+            float(position.get("trailing_peak_price", entry_price)), bid
+        )
+        position["trailing_peak_price"] = peak_price
+        peak_points = peak_price - entry_price
+        if peak_points < activation:
+            return position.get("trailing_stop_price")
+
+        current_stop = position.get("trailing_stop_price")
+        current_steps = int(position.get("trailing_step_count", 0))
+        if current_stop is None:
+            current_stop = entry_price + initial_trail_points
+            position["trailing_stop_price"] = current_stop
+            position["trailing_step_count"] = 0
+            self.log_trailing_event(
+                "ARMED",
+                position,
+                now,
+                entry_price + activation,
+                bid,
+                peak_price,
+                current_stop,
+                threshold_points=activation,
+            )
+            self.persist()
+
+        reached_steps = math.floor((peak_points - activation) / step)
+        for step_number in range(current_steps + 1, reached_steps + 1):
+            next_stop = entry_price + initial_trail_points + step_number * step
+            if next_stop > current_stop:
+                current_stop = next_stop
+                position["trailing_stop_price"] = current_stop
+                position["trailing_step_count"] = step_number
+                self.log_trailing_event(
+                    "STEP_UP",
+                    position,
+                    now,
+                    entry_price + activation + step_number * step,
+                    bid,
+                    peak_price,
+                    current_stop,
+                    threshold_points=activation + step_number * step,
+                )
+                self.persist()
+        return current_stop
+
     def loss_limit_reached(self):
         if not PAPER_LIVE_MAX_CONSECUTIVE_LOSSES:
             return False
@@ -798,7 +909,8 @@ class PaperLive:
         security_id = str(chain["oc"][strike][side]["security_id"])
         if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
             return
-        quantity = option_lot_size(self.master, security_id) * NUM_LOTS
+        lot_size = option_lot_size(self.master, security_id)
+        quantity = lot_size * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
         quote_details = {}
@@ -813,7 +925,8 @@ class PaperLive:
             return
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
-            "side": side.upper(), "quantity": quantity, "entry_price": ask,
+            "side": side.upper(), "quantity": quantity, "lot_size": lot_size,
+            "lots": NUM_LOTS, "entry_price": ask,
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
@@ -832,6 +945,9 @@ class PaperLive:
                 "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
                 "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
                 "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
+                "trailing_stop_enabled": self.banknifty_trailing_enabled(),
+                "trailing_activation_points": PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+                "trailing_step_points": PAPER_LIVE_TRAILING_STEP_POINTS,
                 "futures_atr": atr,
                 "stop_points": round(stop_points, 4),
                 "target_points": round(target_points, 4),
@@ -860,6 +976,11 @@ class PaperLive:
                 if now.astimezone(IST).time() >= clock_time(15, 0)
                 else "SESSION_CUTOFF"
             )
+        trailing_stop = None
+        if not reason:
+            trailing_stop = self.update_trailing_stop(position, bid, now)
+            if trailing_stop is not None and bid <= trailing_stop:
+                reason = "TRAILING_STOP"
         if not reason and bid <= position["stop_loss"]:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
@@ -875,6 +996,20 @@ class PaperLive:
             "exit_quote": quote_details,
             "gross_pnl": pnl, "net_pnl": None,
         }
+        if reason == "TRAILING_STOP":
+            self.log_trailing_event(
+                "EXIT",
+                position,
+                now,
+                position["trailing_stop_price"],
+                bid,
+                position["trailing_peak_price"],
+                position["trailing_stop_price"],
+                threshold_points=(
+                    position["trailing_stop_price"] - position["entry_price"]
+                ),
+                exit_price=bid,
+            )
         self.report["closed_trades"].append(trade)
         self.report["realized_gross_pnl"] = round(
             self.report["realized_gross_pnl"] + pnl, 2
