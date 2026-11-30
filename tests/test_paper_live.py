@@ -113,6 +113,89 @@ def test_entry_time_setting_rejects_invalid_values(monkeypatch, value):
         config._paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
 
 
+def test_atr_multipliers_must_be_enabled_together(monkeypatch):
+    monkeypatch.setenv("PAPER_LIVE_ATR_STOP_MULTIPLIER", "1.5")
+    monkeypatch.setenv("PAPER_LIVE_ATR_TARGET_MULTIPLIER", "0")
+    with pytest.raises(ValueError, match="enabled together"):
+        config._paper_atr_multipliers()
+    monkeypatch.setenv("PAPER_LIVE_ATR_TARGET_MULTIPLIER", "3")
+    assert config._paper_atr_multipliers() == (1.5, 3.0)
+
+
+def test_latest_atr_requires_warmup_and_averages_true_range():
+    frame = completed_candles(historical(), NOW)
+    assert paper_live.latest_atr(frame) == pytest.approx(3.0)
+    assert paper_live.latest_atr(frame.iloc[:14]) is None
+
+
+def make_entry_bot(tmp_path, atr=None):
+    master = pd.DataFrame([{
+        "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
+        "SEM_LOT_UNITS": "30",
+    }])
+    client = Mock()
+    client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
+    client.option_chain.return_value = {"status": "success", "data": {"data": {
+        "last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}},
+    }}}
+    client.quote_data.return_value = {
+        "status": "success",
+        "data": quote(datetime.now(IST).replace(microsecond=0), bid=100, ask=101),
+    }
+    return PaperLive(client, master, "2", tmp_path / "report.json")
+
+
+LONG_SIGNAL = {"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}
+NO_SIGNAL = {"close": 100, "ema_9": 100, "vwap": 105, "rsi": 50}
+
+
+def test_transition_gate_blocks_continued_state_and_allows_fresh_signal(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", True)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW, previous_indicators=LONG_SIGNAL)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+    bot.maybe_enter(LONG_SIGNAL, NOW, previous_indicators=NO_SIGNAL)
+    assert bot.position is not None
+    bot.client.place_order.assert_not_called()
+
+
+def test_transition_gate_off_preserves_state_based_entries(tmp_path):
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW, previous_indicators=LONG_SIGNAL)
+    assert bot.position is not None
+
+
+def test_atr_scaled_stop_and_target_replace_fixed_points(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 1.5)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 3.0)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW, atr=None)
+    assert bot.position is None
+    bot.maybe_enter(LONG_SIGNAL, NOW, atr=30.0)
+    assert bot.position["stop_loss"] == pytest.approx(101 - 45)
+    assert bot.position["target"] == pytest.approx(101 + 90)
+    assert bot.position["entry_controls"]["futures_atr"] == 30.0
+    assert bot.position["entry_controls"]["stop_points"] == 45.0
+
+
+def test_candles_supplies_previous_indicators_and_atr(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 1.5)
+    data = historical()
+    data["close"] = [100 + 0.1 * i for i in range(18)]
+    data["high"] = [103.0] * 18
+    client = Mock()
+    client.intraday_minute_data.return_value = {"status": "success", "data": data}
+    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.maybe_enter = Mock()
+    bot.candles(NOW)
+    (_, _, previous, atr), _ = bot.maybe_enter.call_args
+    assert previous is not None
+    assert atr == pytest.approx(4.0)
+
+
 def test_entry_window_is_start_inclusive_and_end_exclusive(tmp_path, monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", clock_time(9, 45))
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", clock_time(15, 0))
@@ -547,6 +630,30 @@ def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
     )
     assert f'ARGS: -3.13 -u "{tmp_path}\\paper_live.py"' in result.stdout
     assert result.returncode == 7
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
+def test_status_batch_detects_only_its_workspace_runner(tmp_path):
+    shutil.copyfile(Path(__file__).parents[1] / "paper_status.bat", tmp_path / "paper_status.bat")
+    script = tmp_path / "paper_live.py"
+    script.write_text("import time\ntime.sleep(8)\n", encoding="utf-8")
+    python = getattr(sys, "_base_executable", sys.executable)
+    runner = subprocess.Popen([python, "-u", str(script)])
+    result = subprocess.run(
+        [os.environ["COMSPEC"], "/d", "/c", "paper_status.bat"],
+        cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0
+    assert "Running" in result.stdout
+    assert str(runner.pid) in result.stdout
+    assert runner.wait(timeout=12) == 0
+    result = subprocess.run(
+        [os.environ["COMSPEC"], "/d", "/c", "paper_status.bat"],
+        cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0
+    assert "Running " not in result.stdout
+    assert "NotRunning" in result.stdout or "UNKNOWN" in result.stdout
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")

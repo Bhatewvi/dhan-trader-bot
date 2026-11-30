@@ -242,6 +242,17 @@ def _paper_entry_time(name: str):
         raise ValueError(f"{name} must be empty or a valid HH:MM") from error
 
 
+def _paper_atr_multipliers():
+    stop = _paper_nonnegative("PAPER_LIVE_ATR_STOP_MULTIPLIER")
+    target = _paper_nonnegative("PAPER_LIVE_ATR_TARGET_MULTIPLIER")
+    if (stop > 0) != (target > 0):
+        raise ValueError(
+            "PAPER_LIVE_ATR_STOP_MULTIPLIER and PAPER_LIVE_ATR_TARGET_MULTIPLIER "
+            "must be enabled together or both left at 0"
+        )
+    return stop, target
+
+
 PAPER_LIVE_STOP_COOLDOWN_SECONDS = _paper_nonnegative(
     "PAPER_LIVE_STOP_COOLDOWN_SECONDS", integer=True
 )
@@ -249,6 +260,10 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
     "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", integer=True
 )
 PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
+PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
+    "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
+)
+PAPER_LIVE_ATR_STOP_MULTIPLIER, PAPER_LIVE_ATR_TARGET_MULTIPLIER = _paper_atr_multipliers()
 PAPER_LIVE_ENTRY_START_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
 PAPER_LIVE_ENTRY_END_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_END_TIME")
 if (

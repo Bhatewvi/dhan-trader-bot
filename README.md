@@ -198,6 +198,24 @@ New trades record the observed best bid, best ask, spread and local quote
 observation time and entry-filter settings; these are not exchange depth-update
 timestamps.
 
+Two further opt-in entry refinements (also disabled by default):
+
+```text
+PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION=false
+PAPER_LIVE_ATR_STOP_MULTIPLIER=0
+PAPER_LIVE_ATR_TARGET_MULTIPLIER=0
+```
+
+With the transition gate on, a new entry requires the signal state of the
+latest completed candle to differ from the previous completed candle's state,
+suppressing repeated entries while an already-established state persists.
+The ATR multipliers replace the fixed stop/target points with multiples of
+the futures 14-period one-minute average true range; both must be set
+together, entries are skipped when ATR is not yet computable, and the
+futures-point ATR is applied directly to the option premium without a delta
+adjustment (an unmodeled approximation). Exits are never blocked by either
+control, and indicator math is unchanged.
+
 The runner spaces quote, historical-data and option-chain requests and retries
 `RL001` with backoff; it caches the expiry list, not executable quotes. These
 limits are process-local, not account-wide: other clients can still exhaust
@@ -226,6 +244,11 @@ Run `run_trader.bat` and select **6. PAPER LIVE DATA** for the Dhan-data
 simulation. The default close is 15:30 IST (`TRADING_END_TIME`); keep the
 window open and the computer awake. Other menu choices run the original mock
 paper flow, paper wind-down, live mode, API connection test, or test suite.
+
+Run `paper_status.bat` to display the PIDs, status and start time of verified
+paper-live processes for this workspace. It does not start or stop them.
+`UNKNOWN` means a process could not be identified reliably, including an
+older invocation using a relative script path.
 
 Live mode still requires the explicit `LIVE` confirmation and all fail-closed
 environment guards. The launcher never enables live guards automatically.

@@ -24,10 +24,13 @@ from config import (
     MAX_DAILY_LOSS,
     MAX_POSITION_HOLD_MINUTES,
     NUM_LOTS,
+    PAPER_LIVE_ATR_STOP_MULTIPLIER,
+    PAPER_LIVE_ATR_TARGET_MULTIPLIER,
     PAPER_LIVE_ENTRY_END_TIME,
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
@@ -408,6 +411,39 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
     return bid, ask, trade_time
 
 
+def signal_side(indicators):
+    """Map indicator values to the existing CE/PE state conditions."""
+    if indicators is None:
+        return None
+    close, ema, rsi, vwap = (
+        indicators["close"], indicators["ema_9"], indicators["rsi"], indicators["vwap"]
+    )
+    if close > ema and close > vwap and rsi > RSI_OVERBOUGHT:
+        return "ce"
+    if close < ema and close < vwap and rsi < RSI_OVERSOLD:
+        return "pe"
+    return None
+
+
+def latest_atr(frame, period=14):
+    """Average true range of completed futures candles; None when unavailable."""
+    if len(frame) < period + 1:
+        return None
+    previous_close = frame["Close"].shift(1)
+    true_range = pd.concat(
+        [
+            frame["High"] - frame["Low"],
+            (frame["High"] - previous_close).abs(),
+            (frame["Low"] - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    value = true_range.iloc[1:].rolling(period).mean().iloc[-1]
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
 def save_report(path, report):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".paper-live-", suffix=".tmp")
@@ -542,22 +578,26 @@ class PaperLive:
                 return (now - stopped).total_seconds() < PAPER_LIVE_STOP_COOLDOWN_SECONDS
         return False
 
-    def maybe_enter(self, indicators, now):
+    def maybe_enter(self, indicators, now, previous_indicators=None, atr=None):
         if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
             return
         entry_check_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_check_now >= self.entry_deadline)
                 or not self.entry_window_open(entry_check_now) or self.loss_limit_reached()):
             return
-        close, ema, rsi, vwap = (
-            indicators["close"], indicators["ema_9"], indicators["rsi"], indicators["vwap"]
-        )
-        if close > ema and close > vwap and rsi > RSI_OVERBOUGHT:
-            side = "ce"
-        elif close < ema and close < vwap and rsi < RSI_OVERSOLD:
-            side = "pe"
-        else:
+        side = signal_side(indicators)
+        if side is None:
             return
+        if (PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION
+                and signal_side(previous_indicators) == side):
+            return
+        stop_points, target_points = STOP_LOSS_POINTS, TARGET_POINTS
+        if PAPER_LIVE_ATR_STOP_MULTIPLIER:
+            if atr is None:
+                print("Entry skipped: ATR unavailable for volatility-scaled stops", flush=True)
+                return
+            stop_points = PAPER_LIVE_ATR_STOP_MULTIPLIER * atr
+            target_points = PAPER_LIVE_ATR_TARGET_MULTIPLIER * atr
         if self._expiries is None:
             expiries = self.request_data("data", self.client.expiry_list, INDEX_ID, "IDX_I").get("data")
             if not isinstance(expiries, list):
@@ -606,9 +646,15 @@ class PaperLive:
                     PAPER_LIVE_ENTRY_END_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_END_TIME is not None else None
                 ),
+                "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
+                "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
+                "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
+                "futures_atr": atr,
+                "stop_points": round(stop_points, 4),
+                "target_points": round(target_points, 4),
             },
-            "stop_loss": max(0.05, ask - STOP_LOSS_POINTS),
-            "target": ask + TARGET_POINTS,
+            "stop_loss": max(0.05, ask - stop_points),
+            "target": ask + target_points,
         }
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
@@ -657,7 +703,12 @@ class PaperLive:
             return
         indicators = get_latest_indicators(frame)
         if indicators is not None:
-            self.maybe_enter(indicators, now)
+            previous = (
+                get_latest_indicators(frame.iloc[:-1])
+                if PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION and len(frame) > 1 else None
+            )
+            atr = latest_atr(frame) if PAPER_LIVE_ATR_STOP_MULTIPLIER else None
+            self.maybe_enter(indicators, now, previous, atr)
         self.last_candle = latest
         self.report["last_completed_candle"] = latest.isoformat()
         self.persist()
