@@ -54,16 +54,23 @@ QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
 REPORT_DIR = Path(__file__).resolve().parent / "artifacts"
 
 
+def _paper_script_pattern(script_path):
+    escaped_path = re.escape(str(Path(script_path).resolve()))
+    return r'(?i)(?:^|[\s"])' + escaped_path + r'(?=$|[\s"])'
+
+
 def running_paper_processes():
-    """Find Windows paper runners without exposing process command lines."""
+    """Find runners of this exact script without exposing process command lines."""
     if os.name != "nt":
         raise RuntimeError("Cannot verify legacy paper processes on this platform")
     system_root = os.environ.get("SystemRoot")
     if not system_root:
         raise RuntimeError("Unable to locate Windows PowerShell; recovery blocked")
     powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    script_pattern = _paper_script_pattern(Path(__file__)).replace("'", "''")
     script = r"""
 $ErrorActionPreference = 'Stop'
+$scriptPattern = 'SCRIPT_PATTERN'
 $processes = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe' OR Name = 'py.exe'")
 $current = $processes | Where-Object { $_.ProcessId -eq CURRENT_PID } | Select-Object -First 1
 if (-not $current -or -not $current.CommandLine) { Write-Output 'UNKNOWN'; exit 0 }
@@ -77,13 +84,13 @@ while ($parentId) {
 }
 foreach ($process in $processes) {
     if ($excluded -contains [int]$process.ProcessId) { continue }
-    if (-not $process.CommandLine) { Write-Output 'UNKNOWN'; continue }
-    if ($process.CommandLine -match '(?i)(^|[\s"\\/])paper_live\.py([\s"]|$)' -or
-        $process.CommandLine -match '(?i)(^|\s)-m\s+paper_live(\s|$)') {
+    if ($process.CommandLine -and $process.CommandLine -match $scriptPattern) {
         Write-Output ("PID:" + $process.ProcessId)
     }
 }
-""".replace("CURRENT_PID", str(os.getpid()))
+""".replace("CURRENT_PID", str(os.getpid())).replace(
+        "SCRIPT_PATTERN", script_pattern
+    )
     try:
         result = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],

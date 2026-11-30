@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -614,6 +615,17 @@ def test_session_window_waits_before_open_and_rejects_weekend_or_after_close(mon
         session_window(NOW.replace(day=29))
     with pytest.raises(RuntimeError, match="close"):
         session_window(NOW.replace(hour=15, minute=30))
+
+
+def test_process_probe_matches_only_the_exact_paper_script_path(tmp_path):
+    nifty_script = tmp_path / "NIFTY" / "paper_live.py"
+    banknifty_script = tmp_path / "BANKNIFTY" / "paper_live.py"
+    pattern = paper_live._paper_script_pattern(nifty_script)
+    python = f'"{sys.executable}" -u '
+
+    assert re.search(pattern, python + f'"{nifty_script.resolve()}"')
+    assert not re.search(pattern, python + f'"{banknifty_script.resolve()}"')
+    assert not re.search(pattern, f'"{sys.executable}" -m paper_live')
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
