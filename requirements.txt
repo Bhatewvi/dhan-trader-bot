@@ -1,4 +1,4 @@
-# Bank Nifty Scalping Bot Dependencies
+# NIFTY Scalping Bot Dependencies
 
 # DhanHQ Official API Client (v2.2.0 for OAuth support)
 dhanhq>=2.2.0

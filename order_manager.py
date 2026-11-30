@@ -1,5 +1,5 @@
 """
-Order Manager for Bank Nifty Scalping Bot.
+Order Manager for NIFTY options trading.
 Handles order execution, position tracking, and risk management.
 """
 
@@ -12,6 +12,7 @@ from dhanhq import dhanhq
 
 from config import (
     get_dhan_context,
+    INDEX_SYMBOL,
     INDEX_EXCHANGE_SEGMENT,
     INDEX_SECURITY_ID,
     MAX_DAILY_LOSS,
@@ -28,13 +29,7 @@ from config import (
     validate_live_mode,
 )
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
-from utils import (
-    SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger,
-    trading_deadline,
-)
-
-
-IST = ZoneInfo("Asia/Kolkata")
+from utils import SLUpdateThrottle, Throttle, async_retry, get_expiry_string, logger
 
 
 class OrderManager:
@@ -96,15 +91,29 @@ class OrderManager:
         Returns:
             Security ID or None if not found
         """
-        if expiry is None:
-            expiry = get_expiry_string()
-
         try:
             if self.paper_trading:
                 # Return mock token for paper trading
+                expiry = expiry or get_expiry_string()
                 mock_token = f"MOCK_{strike}_{option_type.value}_{expiry}"
                 logger.debug(f"Mock token: {mock_token}")
                 return mock_token
+
+            if expiry is None:
+                expiry_response = self.dhan.expiry_list(
+                    int(INDEX_SECURITY_ID), INDEX_EXCHANGE_SEGMENT
+                )
+                expiry_data = (
+                    expiry_response.get("data")
+                    if isinstance(expiry_response, dict)
+                    else None
+                )
+                expiries = (
+                    expiry_data.get("data")
+                    if isinstance(expiry_data, dict)
+                    else None
+                )
+                expiry = select_active_expiry(expiries)
 
             # Fetch option chain from Dhan
             chain = self.dhan.option_chain(
@@ -113,18 +122,27 @@ class OrderManager:
                 expiry=expiry,
             )
 
-            if not chain or "data" not in chain:
+            chain_data = chain.get("data") if isinstance(chain, dict) else None
+            option_chain = (
+                chain_data.get("oc") if isinstance(chain_data, dict) else None
+            )
+            if not isinstance(option_chain, dict):
                 logger.error(f"Invalid option chain response: {chain}")
                 return None
 
-            # Parse the chain to find matching contract
-            # Note: Exact parsing depends on Dhan's response structure
-            for contract in chain.get("data", []):
-                contract_strike = contract.get("strike_price")
-                contract_type = contract.get("option_type")
-
-                if contract_strike == strike and contract_type == option_type.value:
-                    return str(contract.get("security_id"))
+            chain_option_type = "ce" if option_type == OptionType.CALL else "pe"
+            for contract_strike, options in option_chain.items():
+                if (
+                    float(contract_strike) != float(strike)
+                    or not isinstance(options, dict)
+                ):
+                    continue
+                contract = options.get(chain_option_type)
+                if (
+                    isinstance(contract, dict)
+                    and contract.get("security_id") is not None
+                ):
+                    return str(contract["security_id"])
 
             logger.warning(f"Contract not found: {strike} {option_type.value}")
             return None
@@ -336,7 +354,7 @@ class OrderManager:
         # Create position
         position = Position(
             security_id=token,
-            symbol=f"BANKNIFTY {atm_strike} {option_type.value}",
+            symbol=f"{INDEX_SYMBOL} {atm_strike} {option_type.value}",
             option_type=option_type,
             strike=atm_strike,
             quantity=QUANTITY,

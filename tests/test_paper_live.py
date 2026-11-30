@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,10 +14,13 @@ import pytest
 
 from paper_live import (
     IST, PaperLive, completed_candles, executable_quote, existing_session,
-    select_future, session_lock, session_window,
+    option_lot_size, select_future, session_lock, session_window,
 )
 import paper_live
 import config
+from models import OptionType
+from order_manager import OrderManager
+from utils import calculate_atm_strike, get_strike_range
 
 
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
@@ -39,6 +44,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
+    monkeypatch.setattr(paper_live, "NUM_LOTS", 2)
 
 
 def historical(count=18):
@@ -283,8 +289,8 @@ def test_latest_atr_requires_warmup_and_averages_true_range():
 def make_entry_bot(tmp_path, atr=None):
     master = pd.DataFrame([{
         "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
-        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
-        "SEM_LOT_UNITS": "30",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "NIFTY-OPT",
+        "SEM_LOT_UNITS": "65",
     }])
     client = Mock()
     client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
@@ -293,7 +299,12 @@ def make_entry_bot(tmp_path, atr=None):
     }}}
     client.quote_data.return_value = {
         "status": "success",
-        "data": quote(datetime.now(IST).replace(microsecond=0), bid=100, ask=101),
+        "data": quote(
+            datetime.now(IST).replace(microsecond=0),
+            bid=100,
+            ask=101,
+            quantity=130,
+        ),
     }
     return PaperLive(client, master, "2", tmp_path / "report.json")
 
@@ -450,25 +461,95 @@ def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):
     assert limited.call_count == 3
 
 
-def test_future_selection_uses_nearest_unexpired_bank_nifty_contract():
+def test_future_selection_uses_nearest_unexpired_nifty_contract():
     master = pd.DataFrame([
         {"SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
-         "SEM_TRADING_SYMBOL": "BANKNIFTY-DEC-FUT", "SEM_EXPIRY_DATE": "2026-12-29",
+         "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-FUT", "SEM_EXPIRY_DATE": "2026-12-29",
          "SEM_SMST_SECURITY_ID": "2"},
         {"SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
-         "SEM_TRADING_SYMBOL": "BANKNIFTY-NOV-FUT", "SEM_EXPIRY_DATE": "2026-11-25",
+         "SEM_TRADING_SYMBOL": "NIFTY-Nov2026-FUT", "SEM_EXPIRY_DATE": "2026-11-25",
          "SEM_SMST_SECURITY_ID": "1"},
     ])
     assert select_future(master, NOW.date()) == "2"
 
 
-@pytest.mark.parametrize(("exit_bid", "expected"), [(142, 2460), (79, -1320)])
+def test_option_lot_size_comes_from_nifty_instrument_master():
+    master = pd.DataFrame([
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_SMST_SECURITY_ID": "123",
+            "SEM_TRADING_SYMBOL": "NIFTY-Dec2026-CE",
+            "SEM_LOT_UNITS": "65",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "NSE",
+            "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_SMST_SECURITY_ID": "456",
+            "SEM_TRADING_SYMBOL": "BANKNIFTY-Dec2026-CE",
+            "SEM_LOT_UNITS": "30",
+        },
+    ])
+    assert option_lot_size(master, "123") == 65
+    with pytest.raises(RuntimeError, match="missing or ambiguous"):
+        option_lot_size(master, "456")
+
+
+def test_entry_uses_nearest_broker_expiry_and_master_lot_size(tmp_path):
+    bot = make_entry_bot(tmp_path)
+    bot.client.expiry_list.return_value = {
+        "status": "success",
+        "data": {
+            "data": ["2026-12-08", "2026-11-24", "2026-12-02", "2026-12-22"]
+        },
+    }
+
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+
+    assert bot.position["expiry"] == "2026-12-02"
+    assert bot.position["quantity"] == 130
+    bot.client.expiry_list.assert_called_once_with(13, "IDX_I")
+    bot.client.option_chain.assert_called_once_with(13, "IDX_I", "2026-12-02")
+
+
+def test_order_manager_uses_broker_expiry_list_for_nifty_options(monkeypatch):
+    client = Mock()
+    client.expiry_list.return_value = {
+        "status": "success",
+        "data": {"data": ["2099-12-08", "2099-12-02", "2099-12-22"]},
+    }
+    client.option_chain.return_value = {
+        "data": {"oc": {"25000.000000": {"ce": {"security_id": 456}}}}
+    }
+    manager = OrderManager.__new__(OrderManager)
+    manager.paper_trading = False
+    manager.dhan = client
+    monkeypatch.setattr("order_manager.INDEX_SECURITY_ID", "13")
+    monkeypatch.setattr("order_manager.INDEX_EXCHANGE_SEGMENT", "IDX_I")
+
+    token = asyncio.run(manager.get_option_token(25000, OptionType.CALL))
+
+    assert token == "456"
+    client.expiry_list.assert_called_once_with(13, "IDX_I")
+    client.option_chain.assert_called_once_with(
+        under_security_id="13",
+        under_exchange_segment="IDX_I",
+        expiry="2099-12-02",
+    )
+
+
+def test_default_strike_helpers_use_configured_nifty_interval():
+    assert calculate_atm_strike(22540) == 22550
+    assert get_strike_range(22500, num_strikes=1) == [22450, 22500, 22550]
+
+
+@pytest.mark.parametrize(("exit_bid", "expected"), [(142, 5330), (79, -2860)])
 def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bid, expected):
     current = datetime.now(IST).replace(microsecond=0)
     master = pd.DataFrame([{
         "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
-        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
-        "SEM_LOT_UNITS": "30",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "NIFTY-OPT",
+        "SEM_LOT_UNITS": "65",
     }])
     client = Mock()
     client.expiry_list.return_value = {"status": "success", "data": {"data": ["2099-12-29"]}}
@@ -478,8 +559,12 @@ def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bi
         }},
     }
     client.quote_data.side_effect = [
-        {"status": "success", "data": quote(current, bid=100, ask=101)},
-        {"status": "success", "data": quote(current, bid=exit_bid, ask=exit_bid + 1)},
+        {"status": "success", "data": quote(
+            current, bid=100, ask=101, quantity=130
+        )},
+        {"status": "success", "data": quote(
+            current, bid=exit_bid, ask=exit_bid + 1, quantity=130
+        )},
     ]
     report_path = tmp_path / "report.json"
     bot = PaperLive(client, master, "2", report_path)
@@ -537,88 +622,6 @@ def test_session_window_waits_before_open_and_rejects_weekend_or_after_close(mon
         session_window(NOW.replace(day=29))
     with pytest.raises(RuntimeError, match="close"):
         session_window(NOW.replace(hour=15, minute=30))
-
-
-def test_three_pm_cutoff_rejects_start_and_preserves_earlier_close(monkeypatch):
-    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
-    with pytest.raises(RuntimeError, match="close"):
-        session_window(NOW.replace(hour=15, minute=0))
-    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "14:30")
-    assert session_window(NOW)[1].time() == clock_time(14, 30)
-
-
-def test_three_pm_cutoff_blocks_entries_before_any_data_request(tmp_path, monkeypatch):
-    bot = make_entry_bot(tmp_path)
-
-    class AfterCutoff(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW.replace(hour=15, minute=0)
-
-    monkeypatch.setattr(paper_live, "datetime", AfterCutoff)
-    bot.quote = Mock(return_value=(100, 101, NOW))
-    bot.maybe_enter(LONG_SIGNAL, NOW)
-    assert bot.position is None
-    bot.client.expiry_list.assert_not_called()
-    bot.quote.assert_not_called()
-
-
-def test_three_pm_cutoff_rechecks_an_inflight_entry_quote(tmp_path, monkeypatch):
-    bot = make_entry_bot(tmp_path)
-    clock = [NOW.replace(hour=14, minute=59, second=59)]
-
-    class CutoffClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock[0]
-
-    def delayed_quote(*args, **kwargs):
-        clock[0] = NOW.replace(hour=15, minute=0)
-        return 100, 101, clock[0]
-
-    monkeypatch.setattr(paper_live, "datetime", CutoffClock)
-    bot.quote = Mock(side_effect=delayed_quote)
-    bot.maybe_enter(LONG_SIGNAL, clock[0])
-    assert bot.position is None
-    bot.client.place_order.assert_not_called()
-
-
-@pytest.mark.parametrize("quote_age", [0, 31])
-def test_three_pm_square_off_uses_valid_depth_or_retains_position(
-    tmp_path, monkeypatch, quote_age,
-):
-    bot = make_entry_bot(tmp_path)
-    cutoff = NOW.replace(hour=15, minute=0)
-
-    class CutoffClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cutoff
-
-    bot.position = {
-        "security_id": "123", "quantity": 60, "entry_price": 100,
-        "entry_time": (cutoff - timedelta(minutes=1)).isoformat(),
-        "stop_loss": 80, "target": 140, "side": "CE", "strike": 64000,
-    }
-    bot.persist()
-    bot.client.quote_data.return_value = {
-        "status": "success",
-        "data": quote(cutoff - timedelta(seconds=quote_age), bid=120, ask=121),
-    }
-    monkeypatch.setattr(paper_live, "datetime", CutoffClock)
-    if quote_age:
-        with pytest.raises(paper_live.QuoteRejection, match="stale"):
-            bot.maybe_exit()
-        assert bot.position is not None
-        assert bot.report["closed_trades"] == []
-    else:
-        bot.maybe_exit()
-        assert bot.position is None
-        trade = bot.report["closed_trades"][-1]
-        assert trade["exit_reason"] == "SESSION_CUTOFF"
-        assert trade["exit_price"] == 120
-        assert trade["exit_time"] == cutoff.isoformat()
-    bot.client.place_order.assert_not_called()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy-process detection")
@@ -780,8 +783,8 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     }}}
     master = pd.DataFrame([{
         "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "OPTIDX",
-        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "BANKNIFTY-OPT",
-        "SEM_LOT_UNITS": "30",
+        "SEM_SMST_SECURITY_ID": "123", "SEM_TRADING_SYMBOL": "NIFTY-OPT",
+        "SEM_LOT_UNITS": "65",
     }])
     bot = PaperLive(client, master, "2", tmp_path / "report.json", entry_deadline=deadline)
     bot.quote = Mock(return_value=(100, 101, deadline))

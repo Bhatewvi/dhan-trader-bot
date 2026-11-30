@@ -17,7 +17,7 @@ if exist ".venv\Scripts\python.exe" (
 )
 
 echo ================================================
-echo Bank Nifty Trading Bot
+echo NIFTY Trading Bot
 echo ================================================
 echo 1. PAPER - mock feed and simulated orders
 echo 2. PAPER_END - stop entries and create paper summary

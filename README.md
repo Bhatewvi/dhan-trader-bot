@@ -1,6 +1,6 @@
-# 🏦 Bank Nifty Scalping Bot
+# 🏦 NIFTY Scalping Bot
 
-A high-frequency scalping bot for Bank Nifty options using the [DhanHQ API](https://dhanhq.co/). Built with Python's async/await architecture for efficient, event-driven trading.
+A high-frequency scalping bot for NIFTY options using the [DhanHQ API](https://dhanhq.co/). Built with Python's async/await architecture for efficient, event-driven trading.
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
@@ -14,7 +14,7 @@ A high-frequency scalping bot for Bank Nifty options using the [DhanHQ API](http
 
 ## 📋 Features
 
-- **High-Frequency Scalping** - Optimized for quick entry/exit on Bank Nifty options
+- **High-Frequency Scalping** - Optimized for quick entry/exit on NIFTY options
 - **Async Event-Driven Architecture** - Efficient processing with asyncio queues
 - **Indicator Strategy** - Combines EMA, RSI, and candle-derived session VWAP
 - **Real-Time Candle Building** - Constructs OHLCV candles from tick data
@@ -148,8 +148,8 @@ python main.py
 python paper_live.py
 ```
 
-This separate paper-only runner uses completed Bank Nifty futures candles for
-EMA/RSI and candle-derived session VWAP, and simulates Bank Nifty option
+This separate paper-only runner uses completed NIFTY futures candles for
+EMA/RSI and candle-derived session VWAP, and simulates NIFTY option
 entries and exits using the displayed ask and bid depth. It never submits
 broker orders. It requires a Dhan data subscription and valid credentials, and
 runs until the configured trading end time; use `--duration-minutes 5` for a
@@ -157,8 +157,14 @@ bounded run. The futures-based strategy is different from the index strategy.
 It rejects incomplete session history, stale last-trade timestamps, and
 insufficient displayed liquidity.
 
-Session reports are written under `artifacts/`. They include losing as well as
-winning trades and gross simulated P&L. Quote depth timestamps, actual fills,
+Option expiry selection uses Dhan's current NIFTY expiry list rather than a
+hard-coded weekday, so broker-provided holiday adjustments are honored. The
+paper live-data runner reads option lot units from the instrument master;
+`LOT_SIZE` and `STRIKE_INTERVAL` configure the main bot.
+
+Session reports are written under `artifacts/<INDEX_SYMBOL>/`, keeping NIFTY
+and BANKNIFTY sessions separate. They include losing as well as winning trades
+and gross simulated P&L. Quote depth timestamps, actual fills,
 brokerage, taxes and additional slippage are not verified or modeled, so net
 profitability is unknown. A position that cannot be priced at shutdown remains
 open in the report rather than being assigned a fabricated exit. Resume such a
@@ -399,7 +405,8 @@ Edit `config.py` to customize:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `PAPER_TRADING` | `True` | Enable/disable paper trading |
-| `LOT_SIZE` | `15` | Bank Nifty lot size |
+| `LOT_SIZE` | `65` | NIFTY lot size used by the configured bot |
+| `STRIKE_INTERVAL` | `50` | NIFTY strike spacing |
 | `NUM_LOTS` | `2` | Number of lots per trade |
 | `STOP_LOSS_POINTS` | `20.0` | Stop loss in points |
 | `TARGET_POINTS` | `40.0` | Target profit in points |

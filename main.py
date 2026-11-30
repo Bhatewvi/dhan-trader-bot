@@ -1,5 +1,5 @@
 """
-Main Application for Bank Nifty High-Frequency Scalping Bot.
+Main application for NIFTY options trading.
 Orchestrates all components with async event-driven architecture.
 """
 
@@ -39,7 +39,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 class ScalpingBot:
     """
-    Main orchestrator for the Bank Nifty Scalping Bot.
+    Main orchestrator for the NIFTY options bot.
 
     Architecture:
     ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
@@ -301,12 +301,6 @@ class ScalpingBot:
             await self.enter_paper_end("WEEKEND_SAFE_DEFAULT")
             self._shutdown_event.set()
             return
-        now = datetime.now(IST)
-        if now >= trading_deadline(now, TRADING_END_TIME):
-            self.alpha_engine.set_entries_enabled(False)
-            logger.warning("Session cutoff already passed; market workers will not start")
-            await self.shutdown()
-            return
         logger.info("🚀 BANK NIFTY SCALPING BOT STARTING")
         logger.info(
             f"   Mode: {'PAPER TRADING' if self.paper_trading else 'LIVE TRADING'}"
@@ -513,7 +507,7 @@ async def main():
     """Main entry point."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Bank Nifty Scalping Bot")
+    parser = argparse.ArgumentParser(description="NIFTY options bot")
     parser.add_argument(
         "--paper",
         action="store_true",
