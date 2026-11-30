@@ -310,7 +310,7 @@ SKIP_MINUTES_AFTER_OPEN = 5
 # LOGGING
 # =============================================================================
 LOG_LEVEL = "INFO"
-LOG_FILE = "logs/trading.log"
+LOG_FILE = os.getenv("LOG_FILE", "logs/trading.log")
 
 # =============================================================================
 # EXCHANGE SEGMENTS (for reference)
