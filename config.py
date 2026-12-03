@@ -259,6 +259,9 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
     "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", integer=True
 )
 PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
+PAPER_LIVE_MAX_TRADES_PER_DAY = _paper_nonnegative("PAPER_LIVE_MAX_TRADES_PER_DAY", integer=True)
+# Skip new entries when the nearest SENSEX option expiry is today (expiry-day gamma).
+PAPER_LIVE_SKIP_EXPIRY_DAY = _env_bool("PAPER_LIVE_SKIP_EXPIRY_DAY", False)
 PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
     "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
 )

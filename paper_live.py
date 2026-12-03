@@ -32,7 +32,9 @@ from config import (
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_MAX_TRADES_PER_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
+    PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     OPTION_EXCHANGE_SEGMENT,
@@ -732,6 +734,16 @@ class PaperLive:
                 return True
         return False
 
+    def daily_trade_limit_reached(self, now):
+        if not PAPER_LIVE_MAX_TRADES_PER_DAY:
+            return False
+        today = now.astimezone(IST).date()
+        taken = sum(
+            1 for trade in self.report["closed_trades"]
+            if datetime.fromisoformat(trade["entry_time"]).astimezone(IST).date() == today
+        )
+        return taken >= PAPER_LIVE_MAX_TRADES_PER_DAY
+
     def contract_cooling_down(self, security_id, now):
         if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
             return False
@@ -748,7 +760,8 @@ class PaperLive:
             return
         entry_check_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_check_now >= self.entry_deadline)
-                or not self.entry_window_open(entry_check_now) or self.loss_limit_reached()):
+                or not self.entry_window_open(entry_check_now) or self.loss_limit_reached()
+                or self.daily_trade_limit_reached(entry_check_now)):
             return
         side = signal_side(indicators)
         if side is None:
@@ -767,6 +780,8 @@ class PaperLive:
             self._expiries = expiries
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
+        if PAPER_LIVE_SKIP_EXPIRY_DAY and str(expiry)[:10] == now.date().isoformat():
+            return
         chain = self.request_data(
             "chain", self.client.option_chain, self.index_id, INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
@@ -813,6 +828,8 @@ class PaperLive:
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
                 "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+                "max_trades_per_day": PAPER_LIVE_MAX_TRADES_PER_DAY,
+                "skip_expiry_day": PAPER_LIVE_SKIP_EXPIRY_DAY,
                 "entry_start_time": (
                     PAPER_LIVE_ENTRY_START_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_START_TIME is not None else None

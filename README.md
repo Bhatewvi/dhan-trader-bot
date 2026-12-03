@@ -201,9 +201,14 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=0
 PAPER_LIVE_MAX_SPREAD_BPS=0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
+PAPER_LIVE_MAX_TRADES_PER_DAY=0
+PAPER_LIVE_SKIP_EXPIRY_DAY=false
 ```
 
-Zero disables each numeric filter. The cooldown applies to the same contract
+Zero disables each numeric filter. `PAPER_LIVE_MAX_TRADES_PER_DAY` counts
+saved trades whose entry is on the current IST date. `PAPER_LIVE_SKIP_EXPIRY_DAY`
+blocks new entries when the nearest broker-listed option expiry is today; exits
+of open positions are unaffected. The cooldown applies to the same contract
 after a stop; the consecutive gross-loss cap stops further entries for the
 session once reached. Both use the saved trade history after resume. Spread
 is measured in basis points of the best-bid/ask midpoint, using the current
@@ -321,7 +326,7 @@ python main.py --test-connection
 
 ### Windows launcher
 
-Run `run_trader.bat` and select **6. PAPER LIVE DATA** for the Dhan-data
+Run `run_trader_SENSEX.bat` and select **6. PAPER LIVE DATA** for the Dhan-data
 simulation. Its hard cutoff is 15:00 IST (or `TRADING_END_TIME` if earlier); keep the
 window open and the computer awake. Other menu choices run the original mock
 paper flow, paper wind-down, live mode, API connection test, or test suite.

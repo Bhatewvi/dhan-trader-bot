@@ -70,7 +70,7 @@ def test_guard_states_reflect_fail_closed_defaults():
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 def test_batch_option_eight_runs_readiness_check(tmp_path):
     shutil.copyfile(
-        Path(__file__).parents[1] / "run_trader.bat", tmp_path / "run_trader.bat"
+        Path(__file__).parents[1] / "run_trader_SENSEX.bat", tmp_path / "run_trader.bat"
     )
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 0\r\n", encoding="ascii"

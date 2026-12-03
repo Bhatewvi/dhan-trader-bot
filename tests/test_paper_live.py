@@ -104,6 +104,8 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADES_PER_DAY", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
@@ -144,7 +146,7 @@ def option_master_row(
         "SEM_TRADING_SYMBOL": f"SENSEX-{expiry}-{strike}-{option_type}",
         "SEM_CUSTOM_SYMBOL": "SENSEX",
         "SEM_LOT_UNITS": str(lot_size),
-        "SEM_TICK_SIZE": "0.05",
+        "SEM_TICK_SIZE": "5.0000",
         "SEM_EXPIRY_DATE": expiry,
         "SEM_STRIKE_PRICE": str(strike),
         "SEM_OPTION_TYPE": option_type,
@@ -697,6 +699,45 @@ def test_stopped_contract_is_not_reentered_during_cooldown(tmp_path, monkeypatch
     client.place_order.assert_not_called()
 
 
+def test_daily_trade_cap_counts_only_todays_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADES_PER_DAY", 2)
+    bot = make_entry_bot(tmp_path)
+    bot.report["closed_trades"] = [
+        {"entry_time": (NOW - timedelta(days=1)).isoformat(), "gross_pnl": 10},
+        {"entry_time": (NOW - timedelta(minutes=20)).isoformat(), "gross_pnl": 10},
+    ]
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is not None
+
+    bot.position = None
+    bot.report["closed_trades"].append(
+        {"entry_time": (NOW - timedelta(minutes=5)).isoformat(), "gross_pnl": 10}
+    )
+    bot.client.reset_mock()
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+    bot.client.quote_data.assert_not_called()
+
+
+@pytest.mark.parametrize(("expiries", "enters"), [
+    (["2026-11-30", "2026-12-03"], False),
+    (["2026-12-03", "2026-12-10"], True),
+])
+def test_skip_expiry_day_blocks_entries_only_when_nearest_expiry_is_today(
+    tmp_path, monkeypatch, expiries, enters,
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", True)
+    bot = make_entry_bot(tmp_path)
+    bot.master = pd.DataFrame([option_master_row(expiry=expiries[0])])
+    bot.client.expiry_list.return_value = {"status": "success", "data": {"data": expiries}}
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert (bot.position is not None) is enters
+    if not enters:
+        bot.client.option_chain.assert_not_called()
+        bot.client.quote_data.assert_not_called()
+
+
 def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):
     elapsed = [0.0]
     monkeypatch.setattr(paper_live.time, "monotonic", lambda: elapsed[0])
@@ -743,6 +784,10 @@ def test_sensex_future_selection_uses_nearest_unexpired_bse_contract():
          "SEM_TRADING_SYMBOL": "SENSEX-Nov2026-FUT", "SEM_CUSTOM_SYMBOL": "SENSEX",
          "SEM_EXPIRY_DATE": "2026-11-25",
          "SEM_SMST_SECURITY_ID": "1"},
+        {"SEM_EXM_EXCH_ID": "BSE", "SEM_INSTRUMENT_NAME": "FUTIDX",
+         "SEM_TRADING_SYMBOL": "SENSEX50-Dec2026-FUT", "SEM_CUSTOM_SYMBOL": "SENSEX50 DEC  FUT",
+         "SEM_EXPIRY_DATE": "2026-12-03",
+         "SEM_SMST_SECURITY_ID": "3"},
     ])
     assert select_future(master, NOW.date()) == "2"
 
@@ -776,6 +821,10 @@ def test_sensex_index_security_id_is_resolved_from_bse_index_master():
         {
             "SEM_EXM_EXCH_ID": "NSE", "SEM_INSTRUMENT_NAME": "INDEX",
             "SEM_SMST_SECURITY_ID": "13", "SEM_TRADING_SYMBOL": "NIFTY",
+        },
+        {
+            "SEM_EXM_EXCH_ID": "BSE", "SEM_INSTRUMENT_NAME": "INDEX",
+            "SEM_SMST_SECURITY_ID": "83", "SEM_TRADING_SYMBOL": "SNSX50",
         },
     ])
     assert paper_live.resolve_index_security_id(master, "SENSEX") == "51"
@@ -1299,7 +1348,7 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
-    source = Path(__file__).parents[1] / "run_trader.bat"
+    source = Path(__file__).parents[1] / "run_trader_SENSEX.bat"
     shutil.copyfile(source, tmp_path / "run_trader.bat")
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
@@ -1342,7 +1391,7 @@ def test_status_batch_detects_only_its_workspace_runner(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 @pytest.mark.parametrize(("confirmation", "expected"), [("RESTART", True), ("no", False)])
 def test_batch_restart_requires_confirmation(tmp_path, confirmation, expected):
-    shutil.copyfile(Path(__file__).parents[1] / "run_trader.bat", tmp_path / "run_trader.bat")
+    shutil.copyfile(Path(__file__).parents[1] / "run_trader_SENSEX.bat", tmp_path / "run_trader.bat")
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
     )

@@ -19,40 +19,42 @@ def load_scrip_master():
     return pd.read_csv(io.BytesIO(response.content), dtype=str, low_memory=False)
 
 
-def _symbol_matches(row, symbol):
-    symbol = symbol.upper()
-    for column in ("SEM_TRADING_SYMBOL", "SEM_CUSTOM_SYMBOL", "SM_SYMBOL_NAME"):
-        value = row.get(column)
-        if value is not None and str(value).strip().upper().startswith(symbol):
-            return True
-    return False
+def _bse(master, instrument):
+    return master[
+        (master["SEM_EXM_EXCH_ID"].astype(str).str.strip() == "BSE")
+        & (master["SEM_INSTRUMENT_NAME"].astype(str).str.strip() == instrument)
+    ]
+
+
+def _trading_symbols(rows):
+    return rows["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper()
+
+
+def _derivative_rows(master, instrument, symbol):
+    # Dhan BSE derivative symbols look like "SENSEX-Dec2026-FUT"; the trailing
+    # "-" keeps SENSEX from also matching SENSEX50 contracts.
+    rows = _bse(master, instrument)
+    return rows[_trading_symbols(rows).str.startswith(f"{symbol.strip().upper()}-")]
 
 
 def resolve_index_security_id(master, symbol):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "BSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "INDEX")
-        & master.apply(_symbol_matches, axis=1, symbol=symbol)
-    ]
+    rows = _bse(master, "INDEX")
+    rows = rows[_trading_symbols(rows) == symbol.strip().upper()]
     if len(rows) != 1:
-        raise RuntimeError("SENSEX index is missing or ambiguous in instrument master")
+        raise RuntimeError(f"{symbol} index is missing or ambiguous in instrument master")
     security_id = str(rows.iloc[0]["SEM_SMST_SECURITY_ID"]).strip()
     if not security_id.isdigit():
-        raise RuntimeError("Invalid SENSEX index security ID in instrument master")
+        raise RuntimeError(f"Invalid {symbol} index security ID in instrument master")
     return security_id
 
 
 def resolve_future_security_id(master, symbol, today: date):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "BSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "FUTIDX")
-        & master.apply(_symbol_matches, axis=1, symbol=symbol)
-    ].copy()
+    rows = _derivative_rows(master, "FUTIDX", symbol).copy()
     rows["expiry"] = pd.to_datetime(rows["SEM_EXPIRY_DATE"], errors="coerce")
     rows = rows[rows["expiry"].dt.date >= today].sort_values("expiry")
     if rows.empty:
-        raise RuntimeError("No current SENSEX futures contract in instrument master")
-    return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"])
+        raise RuntimeError(f"No current {symbol} futures contract in instrument master")
+    return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"]).strip()
 
 
 def resolve_option_metadata(
@@ -64,18 +66,15 @@ def resolve_option_metadata(
     expected_strike=None,
     expected_option_type=None,
 ):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "BSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "OPTIDX")
-        & (master["SEM_SMST_SECURITY_ID"].astype(str) == str(security_id))
-        & master.apply(_symbol_matches, axis=1, symbol=symbol)
-    ]
+    rows = _derivative_rows(master, "OPTIDX", symbol)
+    rows = rows[rows["SEM_SMST_SECURITY_ID"].astype(str).str.strip() == str(security_id)]
     if len(rows) != 1:
         raise RuntimeError("Option contract is missing or ambiguous in instrument master")
     row = rows.iloc[0]
     try:
         lot_size = float(row["SEM_LOT_UNITS"])
-        tick_size = float(row["SEM_TICK_SIZE"])
+        # Compact Scrip Master tick sizes are in paise (e.g. 5.0000 = Rs 0.05).
+        tick_size = float(row["SEM_TICK_SIZE"]) / 100
         expiry = str(row["SEM_EXPIRY_DATE"])[:10]
         strike = float(row["SEM_STRIKE_PRICE"])
         option_type = str(row["SEM_OPTION_TYPE"]).strip().upper()
