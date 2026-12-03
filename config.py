@@ -175,8 +175,14 @@ def preflight_live_auth() -> None:
 # =============================================================================
 # INDEX CONFIGURATION
 # =============================================================================
-INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "NIFTY")
-INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "13")
+_index_symbol = os.getenv("INDEX_SYMBOL", "NIFTY").strip().upper()
+_index_symbol_key = re.sub(r"[^A-Z0-9]", "", _index_symbol)
+INDEX_SYMBOL = (
+    "BANKNIFTY"
+    if _index_symbol_key in {"BANKNIFTY", "NIFTYBANK"}
+    else _index_symbol
+)
+INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "13").strip()
 INDEX_EXCHANGE_SEGMENT = os.getenv("INDEX_EXCHANGE_SEGMENT", "IDX_I")
 FEED_MODE = os.getenv("FEED_MODE", "PAPER").strip().upper()
 WS_SUBSCRIPTION_MODE = os.getenv("WS_SUBSCRIPTION_MODE", "FULL").strip().upper()
@@ -192,6 +198,7 @@ DHAN_PERSIST_TOKEN_TO_ENV = _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False)
 # POSITION SIZING
 # =============================================================================
 LOT_SIZE = _env_int("LOT_SIZE", 65)
+TICK_SIZE = _env_float("TICK_SIZE", 0.05)
 STRIKE_INTERVAL = _env_int("STRIKE_INTERVAL", 50)
 NUM_LOTS = _env_int("NUM_LOTS", 2)  # Number of lots to trade
 QUANTITY = LOT_SIZE * NUM_LOTS  # Total quantity per trade
@@ -215,13 +222,26 @@ RSI_OVERSOLD = _env_float("RSI_OVERSOLD", 40)  # Short signal threshold
 # =============================================================================
 STOP_LOSS_POINTS = _env_float("STOP_LOSS_POINTS", 20.0)
 TARGET_POINTS = _env_float("TARGET_POINTS", 40.0)
+TRAILING_ACTIVATION_POINTS = _env_float("TRAILING_ACTIVATION_POINTS", 25.0)
+TRAILING_STEP_POINTS = _env_float("TRAILING_STEP_POINTS", 5.0)
+if (
+    not math.isfinite(TRAILING_ACTIVATION_POINTS)
+    or not math.isfinite(TRAILING_STEP_POINTS)
+    or TRAILING_ACTIVATION_POINTS <= 0
+    or TRAILING_STEP_POINTS <= 0
+    or TRAILING_ACTIVATION_POINTS < TRAILING_STEP_POINTS
+):
+    raise ValueError(
+        "Trailing activation and distance must be positive, and activation "
+        "must be at least one trail distance"
+    )
 SLIPPAGE_BUFFER = _env_float("SLIPPAGE_BUFFER", 5.0)
 MAX_DAILY_LOSS = _env_float("MAX_DAILY_LOSS", 5000.0)
 MAX_POSITIONS = _env_int("MAX_POSITIONS", 1)
 
 # Optional paper-live entry controls. Zero or an empty time disables each filter.
-def _paper_nonnegative(name: str, integer: bool = False):
-    raw = os.getenv(name, "0").strip()
+def _paper_nonnegative(name: str, integer: bool = False, default=0):
+    raw = os.getenv(name, str(default)).strip()
     try:
         value = int(raw) if integer else float(raw)
     except ValueError as error:
@@ -264,8 +284,33 @@ PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
 PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
     "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
 )
-PAPER_LIVE_STEP_TRAIL_ENABLED = _env_bool("PAPER_LIVE_STEP_TRAIL_ENABLED", True)
+PAPER_LIVE_STEP_TRAIL_ENABLED = _env_bool(
+    "PAPER_LIVE_STEP_TRAIL_ENABLED",
+    _env_bool("PAPER_LIVE_TRAILING_STOP_ENABLED", True),
+)
 PAPER_LIVE_ATR_STOP_MULTIPLIER, PAPER_LIVE_ATR_TARGET_MULTIPLIER = _paper_atr_multipliers()
+
+
+def _paper_live_trailing_settings():
+    activation = _paper_nonnegative(
+        "PAPER_LIVE_TRAILING_ACTIVATION_POINTS",
+        default=TRAILING_ACTIVATION_POINTS,
+    )
+    step = _paper_nonnegative(
+        "PAPER_LIVE_TRAILING_STEP_POINTS", default=TRAILING_STEP_POINTS
+    )
+    if activation <= 0 or step <= 0 or activation < step:
+        raise ValueError(
+            "PAPER LIVE trailing activation and step must be positive, "
+            "and activation must be at least one step"
+        )
+    return activation, step
+
+
+(
+    PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+    PAPER_LIVE_TRAILING_STEP_POINTS,
+) = _paper_live_trailing_settings()
 PAPER_LIVE_ENTRY_START_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
 PAPER_LIVE_ENTRY_END_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_END_TIME")
 if (
@@ -278,8 +323,8 @@ if (
 # =============================================================================
 # RATE LIMITING
 # =============================================================================
-MAX_ORDERS_PER_SECOND = 25  # Dhan API limit
-ORDER_THROTTLE_SECONDS = 0.05  # Minimum time between orders (1/20 sec)
+MAX_ORDERS_PER_SECOND = 10  # DhanHQ v2 Order API limit
+ORDER_THROTTLE_SECONDS = 0.1
 SL_UPDATE_MIN_POINTS = 5.0  # Minimum price move before updating SL
 SL_UPDATE_MIN_INTERVAL = 2.0  # Minimum seconds between SL updates
 

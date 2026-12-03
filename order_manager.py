@@ -18,28 +18,52 @@ from config import (
     MAX_DAILY_LOSS,
     MAX_ORDERS_PER_SECOND,
     MAX_POSITIONS,
+    NUM_LOTS,
     PAPER_TRADING,
     QUANTITY,
-    SL_UPDATE_MIN_INTERVAL,
-    SL_UPDATE_MIN_POINTS,
     SLIPPAGE_BUFFER,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
+    TRAILING_ACTIVATION_POINTS,
+    TRAILING_STEP_POINTS,
+    TRAILING_STOP_ENABLED,
     TRADING_END_TIME,
     validate_live_mode,
 )
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
+from instrument_master import option_contract_metadata
 from utils import (
-    SLUpdateThrottle,
     Throttle,
     async_retry,
     get_expiry_string,
     logger,
     select_active_expiry,
+    select_banknifty_monthly_expiry,
     trading_deadline,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+def _is_rate_limited(value) -> bool:
+    if isinstance(value, dict):
+        if value.get("http_status") == 429 or value.get("status_code") == 429:
+            return True
+        if str(value.get("error_code", value.get("errorCode", ""))).upper() == "RL001":
+            return True
+        return any(_is_rate_limited(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_is_rate_limited(item) for item in value)
+    if isinstance(value, BaseException):
+        response = getattr(value, "response", None)
+        if getattr(response, "status_code", None) == 429:
+            return True
+        message = str(value).upper()
+        return "RL001" in message or (
+            "429" in message
+            and any(marker in message for marker in ("HTTP", "RATE", "TOO MANY"))
+        )
+    return False
 
 
 class OrderManager:
@@ -47,7 +71,7 @@ class OrderManager:
     Manages order execution with Dhan API.
     Features:
     - Marketable limit orders to minimize slippage
-    - Rate limiting (25 orders/sec max)
+    - Rate limiting (10 orders/sec max)
     - Position tracking with SL/Target
     - Daily loss limit enforcement
     """
@@ -60,6 +84,8 @@ class OrderManager:
             paper_trading: If True, simulate orders without live execution
         """
         self.paper_trading = paper_trading
+        self.index_security_id = INDEX_SECURITY_ID
+        self.instrument_master = None
 
         # Initialize Dhan client
         if not paper_trading:
@@ -77,10 +103,8 @@ class OrderManager:
 
         # Rate limiting
         self._order_throttle = Throttle(MAX_ORDERS_PER_SECOND, 1.0)
-        self._sl_update_throttle = SLUpdateThrottle(
-            SL_UPDATE_MIN_POINTS, SL_UPDATE_MIN_INTERVAL
-        )
-
+        self._data_throttle = Throttle(5, 1.0)
+        self._option_chain_throttle = Throttle(1, 3.1)
         # Daily statistics
         self._daily_stats = TradeStats(date=datetime.now().date())
 
@@ -90,16 +114,45 @@ class OrderManager:
     async def get_option_token(
         self, strike: int, option_type: OptionType, expiry: Optional[str] = None
     ) -> Optional[str]:
+        contract = await self._get_option_contract(strike, option_type, expiry)
+        return contract[0] if contract else None
+
+    async def _request_with_backoff(self, method, throttle, *args, **kwargs):
+        last_error = None
+        for attempt in range(3):
+            await throttle.acquire()
+            try:
+                response = method(*args, **kwargs)
+            except Exception as error:
+                if not _is_rate_limited(error):
+                    raise
+                last_error = error
+            else:
+                if not _is_rate_limited(response):
+                    return response
+                last_error = RuntimeError("Dhan API returned RL001 or HTTP 429")
+
+            if attempt == 2:
+                raise RuntimeError(
+                    "Dhan API rate limit persisted after retries"
+                ) from last_error
+            delay = 2 ** (attempt + 1)
+            logger.warning(f"Dhan API rate limited; retrying in {delay} seconds")
+            await asyncio.sleep(delay)
+
+    async def _get_option_contract(
+        self, strike: int, option_type: OptionType, expiry: Optional[str] = None
+    ) -> Optional[tuple[str, str]]:
         """
-        Fetch the security ID for a specific option contract.
+        Resolve the option security ID and its broker-provided expiry.
 
         Args:
             strike: Strike price
             option_type: CALL or PUT
-            expiry: Expiry date string (default: next weekly expiry)
+            expiry: Expiry date string (default: current broker-provided expiry)
 
         Returns:
-            Security ID or None if not found
+            Security ID and expiry, or None if not found
         """
         try:
             if self.paper_trading:
@@ -107,11 +160,17 @@ class OrderManager:
                 expiry = expiry or get_expiry_string()
                 mock_token = f"MOCK_{strike}_{option_type.value}_{expiry}"
                 logger.debug(f"Mock token: {mock_token}")
-                return mock_token
+                return mock_token, expiry
+
+            if not self.index_security_id:
+                raise RuntimeError("Index security ID was not resolved from instrument master")
 
             if expiry is None:
-                expiry_response = self.dhan.expiry_list(
-                    int(INDEX_SECURITY_ID), INDEX_EXCHANGE_SEGMENT
+                expiry_response = await self._request_with_backoff(
+                    self.dhan.expiry_list,
+                    self._data_throttle,
+                    int(self.index_security_id),
+                    INDEX_EXCHANGE_SEGMENT,
                 )
                 expiry_data = (
                     expiry_response.get("data")
@@ -123,11 +182,23 @@ class OrderManager:
                     if isinstance(expiry_data, dict)
                     else None
                 )
-                expiry = select_active_expiry(expiries)
+                normalized_symbol = "".join(
+                    character for character in INDEX_SYMBOL.upper()
+                    if character.isalnum()
+                )
+                expiry = (
+                    select_banknifty_monthly_expiry(
+                        expiries, datetime.now(IST).date()
+                    )
+                    if normalized_symbol in {"BANKNIFTY", "NIFTYBANK"}
+                    else select_active_expiry(expiries)
+                )
 
             # Fetch option chain from Dhan
-            chain = self.dhan.option_chain(
-                under_security_id=INDEX_SECURITY_ID,
+            chain = await self._request_with_backoff(
+                self.dhan.option_chain,
+                self._option_chain_throttle,
+                under_security_id=self.index_security_id,
                 under_exchange_segment=INDEX_EXCHANGE_SEGMENT,
                 expiry=expiry,
             )
@@ -152,7 +223,7 @@ class OrderManager:
                     isinstance(contract, dict)
                     and contract.get("security_id") is not None
                 ):
-                    return str(contract["security_id"])
+                    return str(contract["security_id"]), expiry
 
             logger.warning(f"Contract not found: {strike} {option_type.value}")
             return None
@@ -176,7 +247,11 @@ class OrderManager:
             return 150.0  # Placeholder
 
         try:
-            quote = self.dhan.ohlc_data(securities={"NSE_FNO": [security_id]})
+            quote = await self._request_with_backoff(
+                self.dhan.ohlc_data,
+                self._data_throttle,
+                securities={"NSE_FNO": [security_id]},
+            )
 
             if quote and "data" in quote:
                 # Parse LTP from response
@@ -216,9 +291,6 @@ class OrderManager:
         if transaction_type == "BUY" and now >= trading_deadline(now, TRADING_END_TIME):
             logger.warning("Entry blocked: session cutoff reached")
             return None
-
-        # Enforce rate limiting
-        await self._order_throttle.acquire()
 
         async with self._lock:
             # Check daily loss limit
@@ -260,40 +332,55 @@ class OrderManager:
                     security_id, transaction_type, quantity, price
                 )
 
-            try:
-                # Place order via Dhan API
-                order = self.dhan.place_order(
-                    security_id=security_id,
-                    exchange_segment=self.dhan.NSE_FNO,
-                    transaction_type=(
-                        self.dhan.BUY if transaction_type == "BUY" else self.dhan.SELL
-                    ),
-                    quantity=quantity,
-                    order_type=self.dhan.LIMIT,
-                    price=price,
-                    product_type=self.dhan.INTRA,
-                    validity=self.dhan.DAY,
-                )
-
-                self._daily_stats.orders_placed += 1
-
-                if order and "orderId" in order:
-                    logger.info(f"✅ Order placed: {order['orderId']}")
-                    return OrderResponse(
-                        order_id=order["orderId"],
-                        status=OrderStatus.OPEN,
+            for attempt in range(3):
+                await self._order_throttle.acquire()
+                try:
+                    order = self.dhan.place_order(
                         security_id=security_id,
+                        exchange_segment=self.dhan.NSE_FNO,
+                        transaction_type=(
+                            self.dhan.BUY
+                            if transaction_type == "BUY"
+                            else self.dhan.SELL
+                        ),
                         quantity=quantity,
+                        order_type=self.dhan.LIMIT,
                         price=price,
-                        filled_quantity=0,
+                        product_type=self.dhan.INTRA,
+                        validity=self.dhan.DAY,
                     )
+                except Exception as error:
+                    if not _is_rate_limited(error):
+                        logger.error(f"Order execution failed: {error}")
+                        return None
+                    if attempt == 2:
+                        logger.error("Order rate limit persisted after retries")
+                        return None
                 else:
-                    logger.error(f"Order failed: {order}")
-                    return None
+                    if not _is_rate_limited(order):
+                        if order and "orderId" in order:
+                            self._daily_stats.orders_placed += 1
+                            logger.info(f"✅ Order placed: {order['orderId']}")
+                            return OrderResponse(
+                                order_id=order["orderId"],
+                                status=OrderStatus.OPEN,
+                                security_id=security_id,
+                                quantity=quantity,
+                                price=price,
+                                filled_quantity=0,
+                            )
+                        logger.error("Order failed; response has no orderId")
+                        return None
+                    if attempt == 2:
+                        logger.error("Order rate limit persisted after retries")
+                        return None
 
-            except Exception as e:
-                logger.error(f"Order execution failed: {e}")
-                return None
+                delay = 2 ** (attempt + 1)
+                logger.warning(
+                    f"Order API rate limited; retrying in {delay} seconds"
+                )
+                await asyncio.sleep(delay)
+            return None
 
     async def _simulate_order(
         self, security_id: str, transaction_type: str, quantity: int, price: float
@@ -339,15 +426,31 @@ class OrderManager:
         option_type = OptionType.CALL if signal == Signal.BUY_CE else OptionType.PUT
 
         # Get option token
-        token = await self.get_option_token(atm_strike, option_type)
+        resolved_contract = await self._get_option_contract(atm_strike, option_type)
 
-        if not token:
+        if not resolved_contract:
             logger.error(f"Could not get token for {atm_strike} {option_type.value}")
             return None
+        token, expiry = resolved_contract
+
+        quantity = QUANTITY
+        metadata = None
+        if not self.paper_trading:
+            if self.instrument_master is None:
+                raise RuntimeError("Live option contract cannot be checked without instrument master")
+            metadata = option_contract_metadata(
+                self.instrument_master,
+                token,
+                INDEX_SYMBOL,
+                expiry=expiry,
+                strike=atm_strike,
+                option_type=("CE" if option_type == OptionType.CALL else "PE"),
+            )
+            quantity = metadata["lot_size"] * NUM_LOTS
 
         # Place entry order
         order = await self.place_order(
-            security_id=token, transaction_type="BUY", quantity=QUANTITY
+            security_id=token, transaction_type="BUY", quantity=quantity
         )
 
         if not order or order.status == OrderStatus.REJECTED:
@@ -367,12 +470,14 @@ class OrderManager:
             symbol=f"{INDEX_SYMBOL} {atm_strike} {option_type.value}",
             option_type=option_type,
             strike=atm_strike,
-            quantity=QUANTITY,
+            quantity=quantity,
             entry_price=entry_price,
             entry_time=datetime.now(),
             order_id=order.order_id,
             stop_loss=stop_loss,
             target=target,
+            high_water_mark=entry_price,
+            tick_size=metadata["tick_size"] if metadata else None,
         )
 
         self._current_position = position
@@ -399,11 +504,15 @@ class OrderManager:
             return False
 
         position = self._current_position
+        await self.update_trailing_sl(current_ltp)
 
         # Check stop loss
         if position.should_exit_sl(current_ltp):
             logger.warning(f"🛑 Stop Loss Hit! LTP: {current_ltp:.2f}")
-            await self._exit_position(current_ltp, "STOP_LOSS")
+            await self._exit_position(
+                current_ltp,
+                "TRAILING_STOP" if position.trailing_active else "STOP_LOSS",
+            )
             return not self.has_open_position
 
         # Check target
@@ -466,28 +575,29 @@ class OrderManager:
         Args:
             current_ltp: Current option LTP
         """
-        if self._current_position is None:
+        if self._current_position is None or not TRAILING_STOP_ENABLED:
             return
 
         position = self._current_position
+        high_water_mark = max(
+            position.high_water_mark or position.entry_price, current_ltp
+        )
+        position.high_water_mark = high_water_mark
+        if high_water_mark - position.entry_price < TRAILING_ACTIVATION_POINTS:
+            return
 
-        # Calculate new SL (trail by maintaining fixed distance from high)
-        new_sl = current_ltp - STOP_LOSS_POINTS
-
-        # Only update if new SL is higher than current
+        position.trailing_active = True
+        new_sl = max(position.stop_loss, high_water_mark - TRAILING_STEP_POINTS)
         if new_sl <= position.stop_loss:
             return
 
-        # Check throttle
-        if not self._sl_update_throttle.should_update(current_ltp, new_sl):
-            return
-
-        # Update SL
         old_sl = position.stop_loss
         position.stop_loss = new_sl
-        self._sl_update_throttle.mark_updated(new_sl)
 
-        logger.debug(f"📈 SL Updated: {old_sl:.2f} → {new_sl:.2f}")
+        logger.debug(
+            f"SL trailed for option {position.security_id}: "
+            f"{old_sl:.2f} -> {new_sl:.2f}"
+        )
 
     @property
     def has_open_position(self) -> bool:

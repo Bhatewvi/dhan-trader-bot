@@ -72,6 +72,9 @@ def test_batch_option_eight_runs_readiness_check(tmp_path):
     shutil.copyfile(
         Path(__file__).parents[1] / "run_trader.bat", tmp_path / "run_trader.bat"
     )
+    shutil.copyfile(
+        Path(__file__).parents[1] / "run_trader_NIFTY.bat", tmp_path / "run_trader_NIFTY.bat"
+    )
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 0\r\n", encoding="ascii"
     )

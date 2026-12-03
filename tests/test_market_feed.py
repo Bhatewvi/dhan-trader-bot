@@ -9,12 +9,13 @@ from market_feed import MarketFeedHandler
 
 
 NOW = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
+TEST_INDEX_ID = INDEX_SECURITY_ID or "25"
 
 
 def _handler():
     queue = asyncio.Queue()
     handler = MarketFeedHandler(queue, clock_fn=lambda: NOW)
-    handler.add_index()
+    handler.add_index(TEST_INDEX_ID)
     return handler, queue
 
 
@@ -28,7 +29,7 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
     asyncio.run(
         handler._process_message(
             {
-                "security_id": int(INDEX_SECURITY_ID),
+                "security_id": TEST_INDEX_ID,
                 "exchange_segment": MarketFeed.IDX,
                 "LTP": "100.25",
                 "LTT": ltt,
@@ -51,14 +52,14 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
         {"LTT": (NOW + timedelta(seconds=1)).isoformat()},
         {"LTT": (NOW - timedelta(seconds=4)).isoformat()},
         {"LTP": "nan"},
-        {"security_id": 25},
+        {"security_id": "unsubscribed"},
         {"exchange_segment": MarketFeed.NSE_FNO},
     ],
 )
 def test_invalid_or_unsubscribed_packets_are_rejected(overrides):
     handler, queue = _handler()
     packet = {
-        "security_id": int(INDEX_SECURITY_ID),
+        "security_id": TEST_INDEX_ID,
         "exchange_segment": MarketFeed.IDX,
         "LTP": "100.25",
         "LTT": NOW.isoformat(),
@@ -73,7 +74,7 @@ def test_missing_ltt_is_rejected():
     asyncio.run(
         handler._process_message(
             {
-                "security_id": int(INDEX_SECURITY_ID),
+                "security_id": TEST_INDEX_ID,
                 "exchange_segment": MarketFeed.IDX,
                 "LTP": "100",
             }

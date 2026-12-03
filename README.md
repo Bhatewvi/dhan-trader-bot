@@ -1,6 +1,6 @@
 # 🏦 NIFTY Scalping Bot
 
-A high-frequency scalping bot for NIFTY options using the [DhanHQ API](https://dhanhq.co/). Built with Python's async/await architecture for efficient, event-driven trading.
+A scalping bot configured by default for NIFTY options using the [DhanHQ v2 API](https://docs.dhanhq.co/api/v2/). Built with Python's async/await architecture for event-driven trading.
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
@@ -14,14 +14,14 @@ A high-frequency scalping bot for NIFTY options using the [DhanHQ API](https://d
 
 ## 📋 Features
 
-- **High-Frequency Scalping** - Optimized for quick entry/exit on NIFTY options
+- **NIFTY Scalping** - Uses NIFTY option contracts by default
 - **Async Event-Driven Architecture** - Efficient processing with asyncio queues
 - **Indicator Strategy** - Combines EMA, RSI, and candle-derived session VWAP
 - **Real-Time Candle Building** - Constructs OHLCV candles from tick data
 - **WebSocket Market Feed** - Live streaming data via DhanHQ WebSocket
 - **Risk Management** - Configurable stop-loss, targets, and trailing stops
 - **Paper Trading Mode** - Test strategies without risking real money
-- **Rate Limit Handling** - Respects API rate limits (25 orders/second)
+- **Rate Limit Handling** - Throttles order, quote, and option-chain requests
 
 ## 🏗️ Architecture
 
@@ -138,6 +138,10 @@ DHAN_ACCESS_TOKEN=your_access_token
 
 ### 5. Run the Bot
 
+On Windows, use `run_trader_NIFTY.bat` for the NIFTY menu. The legacy
+`run_trader.bat` forwards to that same menu and preserves its exit code.
+Keep BANKNIFTY and SENSEX work in their separate checkouts and branches.
+
 **Paper Trading Mode (Recommended for Testing):**
 ```bash
 python main.py
@@ -148,9 +152,10 @@ python main.py
 python paper_live.py
 ```
 
-This separate paper-only runner uses completed NIFTY futures candles for
+This separate paper-only runner resolves NIFTY's index ID and current
+futures contract from Dhan's scrip master, then uses completed futures candles for
 EMA/RSI and candle-derived session VWAP, and simulates NIFTY option
-entries and exits using the displayed ask and bid depth. It never submits
+entries and exits using the selected contract's displayed ask and bid depth. It never submits
 broker orders. It requires a Dhan data subscription and valid credentials, and
 runs until **15:00 IST every trading day**, or the configured trading end time
 if earlier; use `--duration-minutes 5` for a bounded run. New entries are blocked
@@ -165,10 +170,13 @@ The futures-based strategy is different from the index strategy.
 It rejects incomplete session history, stale last-trade timestamps, and
 insufficient displayed liquidity.
 
-Option expiry selection uses Dhan's current NIFTY expiry list rather than a
-hard-coded weekday, so broker-provided holiday adjustments are honored. The
-paper live-data runner reads option lot units from the instrument master;
-`LOT_SIZE` and `STRIKE_INTERVAL` configure the main bot.
+NIFTY expiry selection uses the nearest non-expired date in Dhan's current
+expiry list, including holiday-adjusted dates; the selected option's
+expiry, strike, option type, lot units, and tick size are checked against the
+scrip master. NIFTY is subscribed on `IDX_I`; option and futures contracts
+are resolved in `NSE_FNO`. The paper-live quantity uses the selected contract's
+master lot units. `LOT_SIZE`, `TICK_SIZE`, and `STRIKE_INTERVAL` are safe fallback
+settings for the main mock-paper flow and do not override live contract metadata.
 
 Session reports are written under `artifacts/<INDEX_SYMBOL>/`, keeping NIFTY
 and BANKNIFTY sessions separate. They include losing as well as winning trades
@@ -215,14 +223,18 @@ timestamps.
 
 ### PAPER LIVE DATA step trail
 
-`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium step
-trail only in menu 6/7. Before a verified full-quantity executable sell bid
-reaches entry +25 points, the initial stop is unchanged. At +25, the trailing
-floor arms at entry +20; at +30 it rises to +25; at +35 it rises to +30.
-Higher observed peaks ratchet in whole 5-point steps, never downward. The
-existing target (normally +40), initial stop (normally -20), 30-minute hold,
-15:00 IST cutoff, quantity, and all quote-validity/depth checks remain in force.
-No new market-data requests or scaling into positions are added.
+`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium trail
+for NIFTY positions in menu 6/7. Before a verified full-quantity executable
+sell bid reaches entry +25 points, the initial stop remains 20 points below
+entry. At +25, the trailing floor arms at entry +20; at +30 it rises to +25;
+at +35 it rises to +30. Higher observed peaks ratchet in whole 5-point steps,
+never downward: a +29.9 peak still leaves the floor at +20. The initial stop
+is unchanged. The retained BANKNIFTY mode instead trails continuously below
+its peak using `PAPER_LIVE_TRAILING_ACTIVATION_POINTS` and
+`PAPER_LIVE_TRAILING_STEP_POINTS`; these overrides do not change NIFTY's
+discrete step trail. The default target (+40), initial stop (-20), 30-minute
+hold, 15:00 IST cutoff, quantity, and all quote-validity/depth checks remain
+in force. No new market-data requests or scaling into positions are added.
 
 The cutoff/forced exit, initial stop, target, and max-hold checks retain their
 existing priority; otherwise a bid at/below the active floor exits with reason
@@ -233,17 +245,18 @@ peaks and delay exits; no locked-in profit or exact fill is guaranteed.
 
 Peak bid and floor are saved in the position's `step_trail` and survive resume.
 Legacy open positions without trail history begin tracking at the next valid
-quote; no historical peak is assumed. Set `PAPER_LIVE_STEP_TRAIL_ENABLED=false`
-to stop new arming/ratcheting. Any already-persisted floor remains enforceable
-so disabling the feature cannot loosen an existing stop. The unrelated main
-bot's `TRAILING_STOP_ENABLED` setting is not used by this rule.
+quote; older persisted trailing-stop state is migrated without loosening its
+floor. Set `PAPER_LIVE_STEP_TRAIL_ENABLED=false` to stop new arming/ratcheting.
+Any already-persisted floor remains enforceable so disabling the feature
+cannot loosen an existing stop. If the new toggle is unset, the legacy
+`PAPER_LIVE_TRAILING_STOP_ENABLED` environment variable is still honored. The
+unrelated main bot's `TRAILING_STOP_ENABLED` setting is not used by this rule.
 
 `PAPER_STEP_TRAIL` JSON events log `TRAIL_ARMED`, `TRAIL_STEPPED`, and
-`TRAILING_STOP`, with security ID, side, quantity, IST timestamp, entry price,
-observed peak bid, trigger bid, floor, and current gain in option points.
-`exit_price` is null for arm/step events and the actual simulated bid fill
-for trail exits. Closed trades retain that state and `net_pnl=null`; fees
-are still not modeled.
+`TRAILING_STOP`, with security ID, side, strike, entry price, observed peak,
+trigger bid, floor, quantity, lot size, lots, and IST timestamp. `exit_price`
+is null for arm/step events and the actual simulated bid fill for trail exits.
+Closed trades retain that state and `net_pnl=null`; fees are still not modeled.
 
 LTT and spread rejections produce `PAPER_QUOTE_REJECTED` JSON warnings in the
 console and application log (`logs/trading.log` by default, overridable with
@@ -280,12 +293,16 @@ futures-point ATR is applied directly to the option premium without a delta
 adjustment (an unmodeled approximation). Exits are never blocked by either
 control, and indicator math is unchanged.
 
-The runner spaces quote, historical-data and option-chain requests and retries
-`RL001` with backoff; it caches the expiry list, not executable quotes. These
-limits are process-local, not account-wide: other clients can still exhaust
-the shared quota. No fees or additional slippage are assumed. These controls
-do not establish profitability, and changing them requires restarting the
-paper runner after its current session is safely stopped or finished.
+DhanHQ v2 request limits used here: Data APIs are kept below 5 requests/second
+and 100,000/day, market-quote requests below 1/second, option-chain requests
+below 1 per 3 seconds per underlying/expiry (and within the 10-unique-scrips
+per 8 seconds limit), and order requests below 10/second. Quote, historical
+data, and option-chain requests are spaced; `429`/`RL001` responses back off.
+The expiry list is cached, not executable quotes. These limits are
+process-local, not account-wide: other clients can still exhaust the shared
+quota. No fees or additional slippage are assumed. These controls do not
+establish profitability, and changing them requires restarting the paper
+runner after its current session is safely stopped or finished.
 
 **Live Trading Mode (not validated; do not use):**
 ```bash
@@ -388,6 +405,16 @@ ALLOW_LIVE_ORDERS=false
 LIVE_FEED_VALIDATED=false
 LIVE_ORDER_GUARD_VALIDATED=false
 FEED_MODE=PAPER
+INDEX_SYMBOL=NIFTY
+INDEX_SECURITY_ID=13
+INDEX_EXCHANGE_SEGMENT=IDX_I
+LOT_SIZE=65
+TICK_SIZE=0.05
+STRIKE_INTERVAL=50
+STOP_LOSS_POINTS=20.0
+TARGET_POINTS=40.0
+TRAILING_ACTIVATION_POINTS=25.0
+TRAILING_STEP_POINTS=5.0
 ```
 
 Live mode additionally requires:
@@ -456,11 +483,14 @@ Edit `config.py` to customize:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `PAPER_TRADING` | `True` | Enable/disable paper trading |
-| `LOT_SIZE` | `65` | NIFTY lot size used by the configured bot |
-| `STRIKE_INTERVAL` | `50` | NIFTY strike spacing |
+| `LOT_SIZE` | `65` | NIFTY fallback lot size; live contract quantity uses scrip-master lot units |
+| `TICK_SIZE` | `0.05` | NIFTY fallback tick size; live contract metadata is verified from the scrip master |
+| `STRIKE_INTERVAL` | `50` | NIFTY fallback strike spacing |
 | `NUM_LOTS` | `2` | Number of lots per trade |
 | `STOP_LOSS_POINTS` | `20.0` | Stop loss in points |
 | `TARGET_POINTS` | `40.0` | Target profit in points |
+| `TRAILING_ACTIVATION_POINTS` | `25.0` | Gain required before the trailing stop activates |
+| `TRAILING_STEP_POINTS` | `5.0` | Distance below the option high-water mark after activation |
 | `MAX_DAILY_LOSS` | `5000.0` | Maximum daily loss (INR) |
 | `CANDLE_TIMEFRAME_SECONDS` | `60` | Candle period (1 min) |
 | `EMA_PERIOD` | `9` | EMA indicator period |
@@ -501,16 +531,16 @@ LIVE trading.
 
 ### Exit Conditions
 
-- **Stop Loss** - Fixed points below entry
-- **Target** - Fixed points above entry
-- **Trailing Stop** - Dynamic stop adjustment as price moves favorably
+- **Stop Loss** - 20 option points below the filled entry price
+- **Target** - 40 option points above the filled entry price
+- **Trailing Stop** - Arms when verified option price reaches entry +25; then trails 5 points below its high-water mark and never widens
 
 ## 🔒 Risk Management
 
 - Maximum 1 position at a time
 - Fixed stop-loss and target levels
 - Daily loss limit enforcement
-- Rate limit compliance (25 orders/second)
+- Rate limit compliance (DhanHQ v2 order API: at most 10 requests/second)
 - Graceful shutdown with position closing
 
 ## 📝 Logging
@@ -537,11 +567,9 @@ python -m pytest tests/
 
 ## 📚 API Reference
 
-This bot uses the official [DhanHQ Python SDK](https://github.com/dhan-oss/DhanHQ-py):
+This bot uses the official [DhanHQ Python SDK](https://github.com/dhan-oss/DhanHQ-py) and DhanHQ v2 documentation:
 
-- [DhanHQ API Documentation](https://dhanhq.co/docs/v2/)
-- [WebSocket Market Feed](https://dhanhq.co/docs/v2/live-market-feed/)
-- [Order Placement](https://dhanhq.co/docs/v2/orders/)
+- [DhanHQ v2 API Documentation](https://docs.dhanhq.co/api/v2/)
 
 ## 🤝 Contributing
 

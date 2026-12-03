@@ -118,6 +118,9 @@ class Position:
     target: float
     current_price: Optional[float] = None
     pnl: float = 0.0
+    high_water_mark: Optional[float] = None
+    tick_size: Optional[float] = None
+    trailing_active: bool = False
 
     def update_pnl(self, current_price: float) -> float:
         """Update and return current P&L."""

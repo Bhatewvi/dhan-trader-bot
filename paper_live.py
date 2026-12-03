@@ -1,7 +1,6 @@
 """Paper-only NIFTY options simulation using Dhan market data."""
 
 import argparse
-import io
 import json
 import math
 import os
@@ -38,6 +37,8 @@ from config import (
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
+    PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+    PAPER_LIVE_TRAILING_STEP_POINTS,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     STOP_LOSS_POINTS,
@@ -46,11 +47,20 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
-from utils import logger, select_active_expiry, trading_deadline
+from instrument_master import (
+    load_instrument_master,
+    option_contract_metadata,
+    resolve_index_security_id,
+)
+from utils import (
+    logger,
+    select_active_expiry,
+    select_banknifty_monthly_expiry,
+    trading_deadline,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
@@ -276,16 +286,17 @@ def session_window(now):
 
 
 def load_master():
-    response = requests.get(MASTER_URL, timeout=30, allow_redirects=False)
-    response.raise_for_status()
-    if response.is_redirect:
-        raise RuntimeError("Instrument master redirected; refusing unexpected endpoint")
-    return pd.read_csv(io.BytesIO(response.content), dtype=str, low_memory=False)
+    return load_instrument_master()
+
+
+def select_index(master):
+    return resolve_index_security_id(master, INDEX_SYMBOL)
 
 
 def select_future(master, today):
     rows = master[
         (master["SEM_EXM_EXCH_ID"] == "NSE")
+        & (master["SEM_SEGMENT"].isin(["D", "NSE_FNO"]))
         & (master["SEM_INSTRUMENT_NAME"] == "FUTIDX")
         & master["SEM_TRADING_SYMBOL"].str.startswith(
             f"{INDEX_SYMBOL}-", na=False
@@ -294,25 +305,14 @@ def select_future(master, today):
     rows["expiry"] = pd.to_datetime(rows["SEM_EXPIRY_DATE"], errors="coerce")
     rows = rows[rows["expiry"].dt.date >= today].sort_values("expiry")
     if rows.empty:
-        raise RuntimeError("No current NIFTY futures contract in instrument master")
+        raise RuntimeError(
+            f"No current {INDEX_SYMBOL} futures contract in instrument master"
+        )
     return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"])
 
 
 def option_lot_size(master, security_id):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "NSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "OPTIDX")
-        & (master["SEM_SMST_SECURITY_ID"] == str(security_id))
-        & master["SEM_TRADING_SYMBOL"].str.startswith(
-            f"{INDEX_SYMBOL}-", na=False
-        )
-    ]
-    if len(rows) != 1:
-        raise RuntimeError("Option contract is missing or ambiguous in instrument master")
-    lot = float(rows.iloc[0]["SEM_LOT_UNITS"])
-    if not math.isfinite(lot) or lot <= 0 or not lot.is_integer():
-        raise RuntimeError("Invalid option lot size in instrument master")
-    return int(lot)
+    return option_contract_metadata(master, security_id, INDEX_SYMBOL)["lot_size"]
 
 
 class DhanTransientDataError(RuntimeError):
@@ -575,6 +575,11 @@ def signal_side(indicators):
     return None
 
 
+def _is_banknifty_symbol(symbol):
+    normalized = re.sub(r"[^A-Z0-9]", "", str(symbol).upper())
+    return normalized in {"BANKNIFTY", "NIFTYBANK"}
+
+
 def latest_atr(frame, period=14):
     """Average true range of completed futures candles; None when unavailable."""
     if len(frame) < period + 1:
@@ -613,17 +618,23 @@ def save_report(path, report):
 
 class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
-                 entry_deadline=None):
+                 entry_deadline=None, index_security_id=None):
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._expiries = None
         self.master = master
         self.future = future
+        self.index_security_id = str(
+            index_security_id if index_security_id is not None
+            else INDEX_SECURITY_ID
+        )
         self.report_path = report_path
         self.report = resume_report if resume_report is not None else {
             "mode": "PAPER_LIVE_DATA",
             "index_symbol": INDEX_SYMBOL,
+            "index_security_id": self.index_security_id,
+            "index_exchange_segment": INDEX_EXCHANGE_SEGMENT,
             "started_at": datetime.now(IST).isoformat(),
             "futures_security_id": future,
             "live_orders_enabled": False,
@@ -655,8 +666,23 @@ class PaperLive:
         self.last_candle = pd.Timestamp(saved_candle) if saved_candle else None
         self.entry_deadline = entry_deadline
         self.position = self.report["open_position"]
-        if self.position is not None and "step_trail" in self.position:
-            trail = self.position["step_trail"]
+        if self.position is not None:
+            if "step_trail" not in self.position:
+                legacy_peak = self.position.pop("trailing_peak_price", None)
+                legacy_stop = self.position.pop("trailing_stop_price", None)
+                self.position.pop("trailing_step_count", None)
+                if legacy_peak is not None or legacy_stop is not None:
+                    self.position["step_trail"] = {
+                        "peak_bid": legacy_peak,
+                        "stop_price": legacy_stop,
+                    }
+            if "step_trail" in self.position:
+                trail = self.position["step_trail"]
+            else:
+                trail = None
+        else:
+            trail = None
+        if trail is not None:
             if not isinstance(trail, dict) or not {"peak_bid", "stop_price"} <= trail.keys():
                 raise ValueError("Invalid saved paper step-trail state")
             for value in (trail["peak_bid"], trail["stop_price"]):
@@ -747,6 +773,112 @@ class PaperLive:
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
         )
 
+    def banknifty_trailing_enabled(self):
+        symbol = self.report.get("index_symbol", INDEX_SYMBOL)
+        return (
+            PAPER_LIVE_STEP_TRAIL_ENABLED
+            and _is_banknifty_symbol(symbol)
+        )
+
+    def log_step_trail(
+        self, position, reason, bid, now, exit_price=None, threshold_points=None
+    ):
+        trail = position["step_trail"]
+        entry = Decimal(str(position["entry_price"]))
+        peak = trail["peak_bid"]
+        stop = trail["stop_price"]
+        logger.info(
+            "PAPER_STEP_TRAIL %s",
+            json.dumps({
+                "reason": reason,
+                "timestamp": now.astimezone(IST).isoformat(),
+                "index_symbol": self.report.get("index_symbol", INDEX_SYMBOL),
+                "security_id": str(position["security_id"]),
+                "side": position.get("side", "NOT_OBSERVED"),
+                "strike": position.get("strike", "NOT_OBSERVED"),
+                "quantity": position.get("quantity", "NOT_OBSERVED"),
+                "lot_size": position.get("lot_size", "NOT_OBSERVED"),
+                "lots": position.get("lots", "NOT_OBSERVED"),
+                "entry_price": float(entry),
+                "peak_bid": peak,
+                "peak_points": (
+                    float(Decimal(str(peak)) - entry) if peak is not None else None
+                ),
+                "trigger_bid": bid,
+                "threshold_points": threshold_points,
+                "trailed_stop_price": stop,
+                "trailed_stop_points": (
+                    float(Decimal(str(stop)) - entry) if stop is not None else None
+                ),
+                "exit_price": exit_price,
+                "exit_points": (
+                    float(Decimal(str(exit_price)) - entry)
+                    if exit_price is not None else None
+                ),
+                "points": float(Decimal(str(bid)) - entry),
+            }, separators=(",", ":"), allow_nan=False),
+        )
+
+    def update_step_trail(self, bid, now):
+        if not PAPER_LIVE_STEP_TRAIL_ENABLED:
+            return
+        if not self.banknifty_trailing_enabled():
+            self.update_nifty_step_trail(bid, now)
+            return
+        position = self.position
+        trail = position.setdefault("step_trail", {"peak_bid": None, "stop_price": None})
+        previous_peak = trail["peak_bid"]
+        peak = bid if previous_peak is None else max(previous_peak, bid)
+        trail["peak_bid"] = peak
+        entry = Decimal(str(position["entry_price"]))
+        activation = Decimal(str(PAPER_LIVE_TRAILING_ACTIVATION_POINTS))
+        step = Decimal(str(PAPER_LIVE_TRAILING_STEP_POINTS))
+        gain = Decimal(str(peak)) - entry
+        events = []
+        current_stop = trail["stop_price"]
+        if gain >= activation:
+            previous_stop = (
+                Decimal(str(current_stop))
+                if current_stop is not None
+                else Decimal(str(position["stop_loss"]))
+            )
+            next_stop = max(previous_stop, Decimal(str(peak)) - step)
+            if next_stop > previous_stop:
+                reason = "TRAIL_ARMED" if current_stop is None else "TRAIL_STEPPED"
+                current_stop = next_stop
+                trail["stop_price"] = float(current_stop)
+                position["stop_loss"] = float(current_stop)
+                events.append((reason, gain))
+        if peak != previous_peak or events:
+            self.persist()
+        for reason, threshold in events:
+            self.log_step_trail(
+                position, reason, bid, now, threshold_points=float(threshold)
+            )
+
+    def update_nifty_step_trail(self, bid, now):
+        position = self.position
+        trail = position.setdefault("step_trail", {"peak_bid": None, "stop_price": None})
+        previous_peak = trail["peak_bid"]
+        peak = bid if previous_peak is None else max(previous_peak, bid)
+        trail["peak_bid"] = peak
+        entry = Decimal(str(position["entry_price"]))
+        gain = Decimal(str(peak)) - entry
+        event = None
+        if gain >= Decimal("25"):
+            steps = (gain - Decimal("25")) // Decimal("5")
+            floor = max(
+                float(entry + Decimal("20") + steps * Decimal("5")),
+                position["stop_loss"],
+            )
+            if trail["stop_price"] is None or floor > trail["stop_price"]:
+                event = "TRAIL_ARMED" if trail["stop_price"] is None else "TRAIL_STEPPED"
+                trail["stop_price"] = floor
+        if peak != previous_peak or event is not None:
+            self.persist()
+        if event is not None:
+            self.log_step_trail(position, event, bid, now)
+
     def loss_limit_reached(self):
         if not PAPER_LIVE_MAX_CONSECUTIVE_LOSSES:
             return False
@@ -794,16 +926,24 @@ class PaperLive:
             stop_points = PAPER_LIVE_ATR_STOP_MULTIPLIER * atr
             target_points = PAPER_LIVE_ATR_TARGET_MULTIPLIER * atr
         if self._expiries is None:
+            if not self.index_security_id:
+                raise RuntimeError("Index security ID was not resolved from instrument master")
             expiries = self.request_data(
-                "data", self.client.expiry_list, INDEX_ID, INDEX_EXCHANGE_SEGMENT
+                "data", self.client.expiry_list, int(self.index_security_id),
+                INDEX_EXCHANGE_SEGMENT
             ).get("data")
             if not isinstance(expiries, list):
                 raise ValueError("Invalid option expiry response")
             self._expiries = expiries
         expiries = self._expiries
-        expiry = select_active_expiry(expiries, now.date())
+        expiry = (
+            select_banknifty_monthly_expiry(expiries, now.date())
+            if _is_banknifty_symbol(INDEX_SYMBOL)
+            else select_active_expiry(expiries, now.date())
+        )
         chain = self.request_data(
-            "chain", self.client.option_chain, INDEX_ID, INDEX_EXCHANGE_SEGMENT, expiry
+            "chain", self.client.option_chain, int(self.index_security_id),
+            INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
         if not isinstance(chain, dict) or not chain.get("oc"):
             raise ValueError("Invalid option chain")
@@ -811,10 +951,22 @@ class PaperLive:
         if not math.isfinite(spot) or spot <= 0:
             raise ValueError("Invalid index price in option chain")
         strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
-        security_id = str(chain["oc"][strike][side]["security_id"])
+        contract = chain["oc"][strike][side]
+        if not isinstance(contract, dict) or contract.get("security_id") is None:
+            raise ValueError("Selected option contract has no security ID")
+        security_id = str(contract["security_id"])
         if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
             return
-        quantity = option_lot_size(self.master, security_id) * NUM_LOTS
+        metadata = option_contract_metadata(
+            self.master,
+            security_id,
+            INDEX_SYMBOL,
+            expiry=expiry,
+            strike=float(strike),
+            option_type=side,
+        )
+        lot_size = metadata["lot_size"]
+        quantity = lot_size * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
         quote_details = {}
@@ -828,8 +980,10 @@ class PaperLive:
             print("Entry skipped: entry window closed while fetching data", flush=True)
             return
         self.position = {
-            "security_id": security_id, "expiry": expiry, "strike": float(strike),
-            "side": side.upper(), "quantity": quantity, "entry_price": ask,
+            "security_id": security_id, "expiry": metadata["expiry"],
+            "strike": metadata["strike"], "tick_size": metadata["tick_size"],
+            "side": side.upper(), "quantity": quantity, "lot_size": lot_size,
+            "lots": NUM_LOTS, "entry_price": ask,
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
@@ -848,58 +1002,20 @@ class PaperLive:
                 "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
                 "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
                 "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
+                "step_trail_enabled": PAPER_LIVE_STEP_TRAIL_ENABLED,
+                "trailing_activation_points": PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
+                "trailing_step_points": PAPER_LIVE_TRAILING_STEP_POINTS,
                 "futures_atr": atr,
                 "stop_points": round(stop_points, 4),
                 "target_points": round(target_points, 4),
-                "step_trail_enabled": PAPER_LIVE_STEP_TRAIL_ENABLED,
             },
             "step_trail": {"peak_bid": None, "stop_price": None},
             "stop_loss": max(0.05, ask - stop_points),
+            "initial_stop_loss": max(0.05, ask - stop_points),
             "target": ask + target_points,
         }
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
-
-    def log_step_trail(self, position, reason, bid, now, exit_price=None):
-        logger.info(
-            "PAPER_STEP_TRAIL %s",
-            json.dumps({
-                "reason": reason, "timestamp": now.isoformat(),
-                "security_id": position["security_id"],
-                "side": position.get("side"), "quantity": position["quantity"],
-                "entry_price": position["entry_price"],
-                "peak_bid": position["step_trail"]["peak_bid"],
-                "trigger_bid": bid,
-                "trailed_stop_price": position["step_trail"]["stop_price"],
-                "exit_price": exit_price,
-                "points": float(Decimal(str(bid)) - Decimal(str(position["entry_price"]))),
-            }, separators=(",", ":"), allow_nan=False),
-        )
-
-    def update_step_trail(self, bid, now):
-        if not PAPER_LIVE_STEP_TRAIL_ENABLED:
-            return
-        position = self.position
-        trail = position.setdefault("step_trail", {"peak_bid": None, "stop_price": None})
-        previous_peak = trail["peak_bid"]
-        peak = bid if previous_peak is None else max(previous_peak, bid)
-        trail["peak_bid"] = peak
-        entry = Decimal(str(position["entry_price"]))
-        gain = Decimal(str(peak)) - entry
-        event = None
-        if gain >= Decimal("25"):
-            steps = (gain - Decimal("25")) // Decimal("5")
-            floor = max(
-                float(entry + Decimal("20") + steps * Decimal("5")),
-                position["stop_loss"],
-            )
-            if trail["stop_price"] is None or floor > trail["stop_price"]:
-                event = "TRAIL_ARMED" if trail["stop_price"] is None else "TRAIL_STEPPED"
-                trail["stop_price"] = floor
-        if peak != previous_peak or event is not None:
-            self.persist()
-        if event is not None:
-            self.log_step_trail(position, event, bid, now)
 
     def maybe_exit(self, force_reason=None):
         if not self.position:
@@ -919,7 +1035,8 @@ class PaperLive:
                 if now.astimezone(IST).time() >= clock_time(15, 0)
                 else "SESSION_CUTOFF"
             )
-        if not reason and bid <= position["stop_loss"]:
+        initial_stop = position.get("initial_stop_loss", position["stop_loss"])
+        if not reason and bid <= initial_stop:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
             reason = "TARGET"
@@ -1026,6 +1143,7 @@ def main():
         else:
             print("Paper session stopped before data became available", flush=True)
             return
+        index_security_id = select_index(master)
         future = select_future(master, now.date())
         if resume_report is not None and resume_report.get("futures_security_id") != future:
             raise RuntimeError("Existing report uses a different futures contract; reconcile it first")
@@ -1038,7 +1156,7 @@ def main():
         )
         bot = PaperLive(
             client, master, future, report_path, resume_report,
-            entry_deadline=deadline,
+            entry_deadline=deadline, index_security_id=index_security_id,
         )
         next_candle_check = 0.0
         failed = False

@@ -128,6 +128,36 @@ def select_active_expiry(
     return min(eligible)[1]
 
 
+def select_banknifty_monthly_expiry(
+    expiries: object, reference_date: Optional[date] = None
+) -> str:
+    """Select the next last-Tuesday monthly expiry present in Dhan's expiry list."""
+    if not isinstance(expiries, list) or not expiries:
+        raise ValueError("Invalid option expiry response")
+    today = reference_date or date.today()
+    eligible = []
+    for expiry in expiries:
+        if not isinstance(expiry, str):
+            raise ValueError("Invalid option expiry")
+        try:
+            expiry_date = date.fromisoformat(expiry)
+        except ValueError as error:
+            raise ValueError("Invalid option expiry") from error
+        if expiry_date < today:
+            continue
+        month_end = (
+            date(expiry_date.year + (expiry_date.month == 12),
+                 1 if expiry_date.month == 12 else expiry_date.month + 1, 1)
+            - timedelta(days=1)
+        )
+        last_tuesday = month_end - timedelta(days=(month_end.weekday() - 1) % 7)
+        if expiry_date == last_tuesday:
+            eligible.append((expiry_date, expiry))
+    if not eligible:
+        raise ValueError("No current BANKNIFTY monthly expiry in Dhan's expiry list")
+    return min(eligible)[1]
+
+
 def get_expiry_string(expiry_date: Optional[datetime] = None) -> str:
     """
     Format the paper-only fallback expiry for a mock option token.
@@ -147,15 +177,7 @@ def get_expiry_string(expiry_date: Optional[datetime] = None) -> str:
 
 
 def get_monthly_expiry(reference_date: Optional[datetime] = None) -> datetime:
-    """
-    Legacy last-Thursday monthly date helper; not used for active contracts.
-
-    Args:
-        reference_date: Date to calculate from (default: today)
-
-    Returns:
-        datetime: Monthly expiry date
-    """
+    """Return a last-Tuesday monthly date for paper-only date calculations."""
     if reference_date is None:
         reference_date = datetime.now()
 
@@ -169,11 +191,10 @@ def get_monthly_expiry(reference_date: Optional[datetime] = None) -> datetime:
 
     last_day = next_month - timedelta(days=1)
 
-    # Find last Thursday
-    days_since_thursday = (last_day.weekday() - 3) % 7
-    last_thursday = last_day - timedelta(days=days_since_thursday)
+    days_since_tuesday = (last_day.weekday() - 1) % 7
+    last_tuesday = last_day - timedelta(days=days_since_tuesday)
 
-    return last_thursday.replace(hour=15, minute=30, second=0, microsecond=0)
+    return last_tuesday.replace(hour=15, minute=30, second=0, microsecond=0)
 
 
 # =============================================================================
