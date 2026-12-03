@@ -4,8 +4,9 @@ Handles order execution, position tracking, and risk management.
 """
 
 import asyncio
+import uuid
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from dhanhq import dhanhq
@@ -30,6 +31,8 @@ from config import (
     TRAILING_STOP_ACTIVATION_POINTS,
     TRAILING_STOP_DISTANCE_POINTS,
     NUM_LOTS,
+    ORDER_RECONCILE_ATTEMPTS,
+    ORDER_RECONCILE_INTERVAL_SECONDS,
     TRADING_END_TIME,
     TRAILING_STOP_ENABLED,
     validate_live_mode,
@@ -39,7 +42,6 @@ from models import OptionType, OrderResponse, OrderStatus, Position, Signal, Tra
 from utils import (
     SLUpdateThrottle,
     Throttle,
-    async_retry,
     get_expiry_string,
     logger,
     select_active_expiry,
@@ -47,6 +49,73 @@ from utils import (
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+PENDING_EXIT = "PENDING_EXIT"
+
+# DhanHQ v2 orderStatus values.
+DHAN_ORDER_STATUS = {
+    "TRANSIT": OrderStatus.PENDING,
+    "PENDING": OrderStatus.OPEN,
+    "PART_TRADED": OrderStatus.PARTIALLY_FILLED,
+    "TRADED": OrderStatus.FILLED,
+    "REJECTED": OrderStatus.REJECTED,
+    "CANCELLED": OrderStatus.CANCELLED,
+    "EXPIRED": OrderStatus.EXPIRED,
+}
+TERMINAL_STATUSES = {
+    OrderStatus.FILLED,
+    OrderStatus.REJECTED,
+    OrderStatus.CANCELLED,
+    OrderStatus.EXPIRED,
+}
+
+
+def response_rows(response: Any) -> List[Dict[str, Any]]:
+    """Rows from a successful dhanhq SDK response ({status, remarks, data})."""
+    if not isinstance(response, dict) or response.get("status") != "success":
+        return []
+    data = response.get("data")
+    if isinstance(data, dict):
+        return [data]
+    if isinstance(data, list):
+        return [row for row in data if isinstance(row, dict)]
+    return []
+
+
+def _number(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def confirmed_fill(
+    order_id: str,
+    order_row: Optional[Dict[str, Any]],
+    trade_rows: List[Dict[str, Any]],
+) -> Tuple[int, float]:
+    """Broker-confirmed (filled quantity, average fill price) for one order.
+
+    Trades (GET /v2/trades/{orderId}) are preferred; the order book's
+    filledQty/averageTradedPrice is the fallback. Requested prices never count.
+    """
+    quantity = 0
+    value = 0.0
+    for trade in trade_rows:
+        if str(trade.get("orderId", order_id)) != str(order_id):
+            continue
+        traded_qty = int(_number(trade.get("tradedQuantity")))
+        traded_price = _number(trade.get("tradedPrice"))
+        if traded_qty > 0 and traded_price > 0:
+            quantity += traded_qty
+            value += traded_qty * traded_price
+    if quantity > 0:
+        return quantity, value / quantity
+    if order_row:
+        filled_qty = int(_number(order_row.get("filledQty")))
+        average = _number(order_row.get("averageTradedPrice"))
+        if filled_qty > 0 and average > 0:
+            return filled_qty, average
+    return 0, 0.0
 
 
 class OrderManager:
@@ -54,7 +123,8 @@ class OrderManager:
     Manages order execution with Dhan API.
     Features:
     - Marketable limit orders to minimize slippage
-    - Rate limiting (25 orders/sec max)
+    - Rate limiting (MAX_ORDERS_PER_SECOND, capped at the DhanHQ v2 limit of 10)
+    - Confirmed-fill accounting: positions open/close only on broker fills
     - Position tracking with SL/Target
     - Daily loss limit enforcement
     """
@@ -100,6 +170,9 @@ class OrderManager:
         self._sl_update_throttle = SLUpdateThrottle(
             SL_UPDATE_MIN_POINTS, SL_UPDATE_MIN_INTERVAL
         )
+
+        # Orders whose final state could not be confirmed; entries stay blocked.
+        self._unresolved_orders: set[str] = set()
 
         # Daily statistics
         self._daily_stats = TradeStats(date=datetime.now().date())
@@ -212,7 +285,6 @@ class OrderManager:
             logger.error(f"Error fetching LTP: {e}")
             return None
 
-    @async_retry(max_retries=2, delay=0.5)
     async def place_order(
         self,
         security_id: str,
@@ -266,6 +338,13 @@ class OrderManager:
                 logger.warning("Max positions reached. Skipping order.")
                 return None
 
+            if transaction_type == "BUY" and self._unresolved_orders:
+                logger.error(
+                    "Entry blocked: unresolved broker orders "
+                    f"{sorted(self._unresolved_orders)} need manual review"
+                )
+                return None
+
             # Get LTP for marketable limit price
             if price is None:
                 ltp = await self.get_option_ltp(security_id)
@@ -295,9 +374,11 @@ class OrderManager:
                     security_id, transaction_type, quantity, price
                 )
 
+            correlation_id = f"SX{transaction_type[0]}{uuid.uuid4().hex[:16]}"
+            order_id: Optional[str] = None
             try:
-                # Place order via Dhan API
-                order = self.dhan.place_order(
+                response = await asyncio.to_thread(
+                    self.dhan.place_order,
                     security_id=security_id,
                     exchange_segment=OPTION_EXCHANGE_SEGMENT,
                     transaction_type=(
@@ -308,27 +389,130 @@ class OrderManager:
                     price=price,
                     product_type=self.dhan.INTRA,
                     validity=self.dhan.DAY,
+                    tag=correlation_id,
                 )
-
                 self._daily_stats.orders_placed += 1
-
-                if order and "orderId" in order:
-                    logger.info(f"✅ Order placed: {order['orderId']}")
-                    return OrderResponse(
-                        order_id=order["orderId"],
-                        status=OrderStatus.OPEN,
-                        security_id=security_id,
-                        quantity=quantity,
-                        price=price,
-                        filled_quantity=0,
-                    )
+                rows = response_rows(response)
+                if rows and rows[0].get("orderId"):
+                    order_id = str(rows[0]["orderId"])
                 else:
-                    logger.error(f"Order failed: {order}")
+                    remarks = (
+                        response.get("remarks") if isinstance(response, dict) else None
+                    )
+                    logger.error(f"Order not acknowledged: {remarks}")
+            except Exception as e:
+                logger.error(f"Order request failed: {type(e).__name__}: {e}")
+
+            if order_id is None:
+                # The request may still have reached the exchange; look it up.
+                order_id = await self._order_id_by_correlation(correlation_id)
+                if order_id is None:
                     return None
 
+            logger.info(f"✅ Order acknowledged: {order_id} ({correlation_id})")
+            return await self.reconcile_order(
+                order_id, security_id, quantity, price, correlation_id
+            )
+
+    async def _order_id_by_correlation(self, correlation_id: str) -> Optional[str]:
+        """GET /v2/orders/external/{correlationId}; None if no order exists."""
+        try:
+            response = await asyncio.to_thread(
+                self.dhan.get_order_by_correlationID, correlation_id
+            )
+        except Exception as e:
+            logger.error(f"Correlation lookup failed: {type(e).__name__}")
+            return None
+        rows = response_rows(response)
+        if rows and rows[0].get("orderId"):
+            order_id = str(rows[0]["orderId"])
+            logger.warning(f"Found order {order_id} via correlationId {correlation_id}")
+            return order_id
+        return None
+
+    async def reconcile_order(
+        self,
+        order_id: str,
+        security_id: str,
+        quantity: int,
+        price: float,
+        correlation_id: Optional[str] = None,
+    ) -> OrderResponse:
+        """Poll GET /v2/orders/{id} until terminal, then read confirmed fills."""
+        status = OrderStatus.PENDING
+        order_row: Optional[Dict[str, Any]] = None
+        remaining: Optional[int] = None
+        message: Optional[str] = None
+        for attempt in range(ORDER_RECONCILE_ATTEMPTS):
+            try:
+                rows = response_rows(
+                    await asyncio.to_thread(self.dhan.get_order_by_id, order_id)
+                )
             except Exception as e:
-                logger.error(f"Order execution failed: {e}")
-                return None
+                logger.warning(f"Order status read failed: {type(e).__name__}")
+                rows = []
+            if rows:
+                order_row = rows[0]
+                raw_status = str(order_row.get("orderStatus", "")).upper()
+                status = DHAN_ORDER_STATUS.get(raw_status, OrderStatus.PENDING)
+                if order_row.get("remainingQuantity") is not None:
+                    remaining = int(_number(order_row.get("remainingQuantity")))
+                message = order_row.get("omsErrorDescription") or message
+            if status in TERMINAL_STATUSES:
+                break
+            if attempt + 1 < ORDER_RECONCILE_ATTEMPTS:
+                await asyncio.sleep(ORDER_RECONCILE_INTERVAL_SECONDS)
+
+        trade_rows: List[Dict[str, Any]] = []
+        if status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or (
+            order_row and _number(order_row.get("filledQty")) > 0
+        ):
+            try:
+                trade_rows = response_rows(
+                    await asyncio.to_thread(self.dhan.get_trade_book, order_id)
+                )
+            except Exception as e:
+                logger.warning(f"Trade book read failed: {type(e).__name__}")
+        filled_qty, average = confirmed_fill(order_id, order_row, trade_rows)
+
+        if status in TERMINAL_STATUSES:
+            self._unresolved_orders.discard(order_id)
+        else:
+            self._unresolved_orders.add(order_id)
+        logger.info(
+            f"Order {order_id}: {status.name} filled={filled_qty} "
+            f"avg={average:.2f} remaining={remaining}"
+        )
+        return OrderResponse(
+            order_id=order_id,
+            status=status,
+            security_id=security_id,
+            quantity=quantity,
+            price=price,
+            filled_quantity=filled_qty,
+            average_price=average,
+            message=message,
+            correlation_id=correlation_id,
+            remaining_quantity=remaining,
+        )
+
+    async def cancel_order(self, order: OrderResponse) -> OrderResponse:
+        """DELETE /v2/orders/{id}, then reconcile the final state and fills."""
+        if self.paper_trading:
+            order.status = OrderStatus.CANCELLED
+            return order
+        await self._order_throttle.acquire()
+        try:
+            response = await asyncio.to_thread(self.dhan.cancel_order, order.order_id)
+            if not (isinstance(response, dict) and response.get("status") == "success"):
+                remarks = response.get("remarks") if isinstance(response, dict) else None
+                logger.error(f"Cancel not acknowledged for {order.order_id}: {remarks}")
+        except Exception as e:
+            logger.error(f"Cancel request failed: {type(e).__name__}")
+        return await self.reconcile_order(
+            order.order_id, order.security_id, order.quantity, order.price,
+            order.correlation_id,
+        )
 
     async def _simulate_order(
         self, security_id: str, transaction_type: str, quantity: int, price: float
@@ -398,12 +582,18 @@ class OrderManager:
             security_id=token, transaction_type="BUY", quantity=quantity
         )
 
-        if not order or order.status == OrderStatus.REJECTED:
+        if order is None:
             logger.error("Entry order failed")
             return None
+        if order.status not in TERMINAL_STATUSES:
+            # Never leave a resting entry behind; keep only confirmed fills.
+            order = await self.cancel_order(order)
+        if order.filled_quantity <= 0 or order.average_price <= 0:
+            logger.error(f"Entry not filled ({order.status.name}); no position opened")
+            return None
 
-        # Calculate SL and Target
-        entry_price = order.average_price or order.price
+        # Confirmed broker fill only; never the requested limit price.
+        entry_price = order.average_price
 
         # For options, SL/Target are based on option premium
         stop_loss = max(contract["tick_size"], entry_price - STOP_LOSS_POINTS)
@@ -415,7 +605,7 @@ class OrderManager:
             symbol=f"{INDEX_SYMBOL} {atm_strike} {option_type.value}",
             option_type=option_type,
             strike=atm_strike,
-            quantity=QUANTITY,
+            quantity=order.filled_quantity,
             entry_price=entry_price,
             entry_time=datetime.now(),
             order_id=order.order_id,
@@ -450,6 +640,11 @@ class OrderManager:
             return False
 
         position = self._current_position
+        if getattr(position, "exit_state", None) == PENDING_EXIT:
+            # Reconcile the outstanding exit order; never send a duplicate.
+            await self._exit_position(current_ltp, position.exit_reason or "PENDING_EXIT")
+            return not self.has_open_position
+
         await self.update_trailing_sl(current_ltp)
 
         # Check stop loss
@@ -467,45 +662,79 @@ class OrderManager:
         return False
 
     async def _exit_position(self, exit_price: float, reason: str) -> None:
-        """Exit the current position."""
+        """Exit the current position using broker-confirmed fills only.
+
+        The position stays open (state PENDING_EXIT) until the exit order's
+        fills are confirmed. Empty, rejected, or unconfirmed responses never
+        clear it, and P&L uses confirmed fill prices, not ``exit_price``.
+        """
         if self._current_position is None:
             return
 
         position = self._current_position
-        # Place exit order
-        order = await self.place_order(
-            security_id=position.security_id,
-            transaction_type="SELL",
-            quantity=position.quantity,
-            price=exit_price - SLIPPAGE_BUFFER,  # Marketable limit for exit
-        )
+        if getattr(position, "exit_state", None) == PENDING_EXIT and position.exit_order_id:
+            if self.paper_trading:
+                return
+            order = await self.reconcile_order(
+                position.exit_order_id, position.security_id,
+                position.quantity, exit_price,
+            )
+        else:
+            position.exit_state = PENDING_EXIT
+            position.exit_reason = reason
+            position.exit_applied_qty = 0
+            position.exit_applied_value = 0.0
+            order = await self.place_order(
+                security_id=position.security_id,
+                transaction_type="SELL",
+                quantity=position.quantity,
+                price=exit_price - SLIPPAGE_BUFFER,  # Marketable limit for exit
+            )
+            if order is None:
+                position.exit_state = None
+                logger.error("Exit order not placed; retaining the open position")
+                return
+            position.exit_order_id = order.order_id
 
-        if (order is None or order.status != OrderStatus.FILLED
-                or order.filled_quantity != position.quantity):
-            logger.error("Exit fill not confirmed; retaining the open position")
+        # Apply only fills not yet counted for this exit order.
+        filled_qty = min(order.filled_quantity, position.quantity + position.exit_applied_qty)
+        new_qty = filled_qty - position.exit_applied_qty
+        if new_qty > 0 and order.average_price > 0:
+            total_value = order.average_price * filled_qty
+            new_value = total_value - position.exit_applied_value
+            position.realized_pnl += new_value - position.entry_price * new_qty
+            position.quantity -= new_qty
+            position.exit_applied_qty = filled_qty
+            position.exit_applied_value = total_value
+
+        if position.quantity > 0:
+            if order.status in TERMINAL_STATUSES:
+                # Rejected/cancelled/expired (or partial then closed): retry later.
+                position.exit_state = None
+                position.exit_order_id = None
+                logger.error(
+                    f"Exit {order.status.name}; retaining {position.quantity} open qty"
+                )
+            else:
+                logger.error(
+                    f"Exit fill not confirmed ({order.status.name}); "
+                    f"{position.quantity} qty remains PENDING_EXIT"
+                )
             return
 
-        if order:
-            # Calculate P&L
-            pnl = (exit_price - position.entry_price) * position.quantity
+        pnl = position.realized_pnl
+        self._daily_stats.total_trades += 1
+        self._daily_stats.total_pnl += pnl
+        if pnl > 0:
+            self._daily_stats.winning_trades += 1
+        else:
+            self._daily_stats.losing_trades += 1
+        logger.info(
+            f"📊 Position closed ({position.exit_reason or reason}): "
+            f"Entry: {position.entry_price:.2f} | "
+            f"Exit fill: {order.average_price:.2f} | P&L: {pnl:+.2f}"
+        )
 
-            # Update stats
-            self._daily_stats.total_trades += 1
-            self._daily_stats.total_pnl += pnl
-
-            if pnl > 0:
-                self._daily_stats.winning_trades += 1
-            else:
-                self._daily_stats.losing_trades += 1
-
-            logger.info(
-                f"📊 Position closed ({reason}): "
-                f"Entry: {position.entry_price:.2f} | "
-                f"Exit: {exit_price:.2f} | "
-                f"P&L: {pnl:+.2f}"
-            )
-
-        # Clear position
         if position.order_id in self._positions:
             del self._positions[position.order_id]
         self._current_position = None

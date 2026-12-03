@@ -315,6 +315,31 @@ underlying/expiry and 10 unique scrips per 8 seconds, and Order APIs at most
 10 requests/second. `RL001` is retried with backoff. These local throttles do
 not coordinate other clients using the same account.
 
+**Live order accounting (offline-tested only; live execution UNVERIFIED):**
+`MAX_ORDERS_PER_SECOND` is clamped to at most 10. Each live order carries a
+unique `correlationId`; an unacknowledged placement is looked up via
+`GET /v2/orders/external/{correlationId}` before it is treated as absent.
+Order state is reconciled through `GET /v2/orders/{orderId}` (`orderStatus`,
+`filledQty`, `remainingQuantity`, `averageTradedPrice`) and fills through
+`GET /v2/trades/{orderId}` (`ORDER_RECONCILE_ATTEMPTS` polls,
+`ORDER_RECONCILE_INTERVAL_SECONDS` apart). Positions open and close only on
+confirmed fill quantity/price; an unfilled entry is cancelled. An exit stays
+`PENDING_EXIT` until confirmed, is reconciled instead of re-sent, and keeps
+any unfilled quantity open after rejection, cancellation, or a partial fill.
+Unresolved orders block new entries. Option exits run only on the option
+contract's own ticks, never on index/futures ticks. Order placement itself is
+never auto-retried, to avoid duplicate orders.
+
+`python live_order_check.py` prints a read-only Stage A plan: the next-expiry
+deep-OTM SENSEX CE (at least 3% OTM), its Scrip Master lot size, and a limit
+price of half the bid. Only with `--confirm`, during market hours and after
+explicit operator approval, does it place exactly one 1-lot `BUY` `LIMIT`
+`INTRADAY` order with a unique `correlationId`. It then polls
+`GET /v2/orders/{id}` and `/v2/orders/external/{correlationId}`, cancels the
+order, and verifies `CANCELLED` and flat positions. It never edits `.env`, so
+all LIVE guards stay false. A log is saved to
+`artifacts/SENSEX/live_order_check_*.json`.
+
 **Live Trading Mode (not validated; do not use):**
 ```bash
 python main.py --live

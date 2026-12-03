@@ -122,6 +122,14 @@ class Position:
     trailing_peak: Optional[float] = None
     current_price: Optional[float] = None
     pnl: float = 0.0
+    # Exit lifecycle: None while open, "PENDING_EXIT" while an exit order is
+    # unconfirmed. Realized P&L accrues only from broker-confirmed exit fills.
+    exit_state: Optional[str] = None
+    exit_reason: Optional[str] = None
+    exit_order_id: Optional[str] = None
+    exit_applied_qty: int = 0
+    exit_applied_value: float = 0.0
+    realized_pnl: float = 0.0
 
     def update_pnl(self, current_price: float) -> float:
         """Update and return current P&L."""
@@ -168,6 +176,8 @@ class OrderResponse:
     average_price: float = 0.0
     message: Optional[str] = None
     timestamp: datetime = field(default_factory=datetime.now)
+    correlation_id: Optional[str] = None
+    remaining_quantity: Optional[int] = None
 
 
 @dataclass

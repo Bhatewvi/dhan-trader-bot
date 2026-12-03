@@ -289,8 +289,18 @@ if (
 # =============================================================================
 # RATE LIMITING
 # =============================================================================
-MAX_ORDERS_PER_SECOND = 10  # DhanHQ v2 order API limit
+DHAN_MAX_ORDERS_PER_SECOND = 10  # DhanHQ v2 Order API limit
+# Never above the DhanHQ v2 cap, whatever .env says.
+MAX_ORDERS_PER_SECOND = max(
+    1, min(_env_int("MAX_ORDERS_PER_SECOND", DHAN_MAX_ORDERS_PER_SECOND),
+           DHAN_MAX_ORDERS_PER_SECOND)
+)
 ORDER_THROTTLE_SECONDS = 0.1  # Minimum time between orders
+# Live order reconciliation via GET /v2/orders/{id} and /v2/trades/{id}.
+ORDER_RECONCILE_ATTEMPTS = max(1, _env_int("ORDER_RECONCILE_ATTEMPTS", 6))
+ORDER_RECONCILE_INTERVAL_SECONDS = max(
+    0.2, _env_float("ORDER_RECONCILE_INTERVAL_SECONDS", 0.5)
+)
 SL_UPDATE_MIN_POINTS = 5.0  # Minimum price move before updating SL
 SL_UPDATE_MIN_INTERVAL = 2.0  # Minimum seconds between SL updates
 
