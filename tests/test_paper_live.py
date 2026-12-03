@@ -105,6 +105,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADES_PER_DAY", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", "same")
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
@@ -767,6 +768,26 @@ def test_expiry_day_mode_selects_contract_expiry(tmp_path, monkeypatch, mode, ex
     assert bot.client.option_chain.call_args.args[-1] == expected_expiry
     assert bot.position["expiry"] == expected_expiry
     assert bot.position["entry_controls"]["expiry_day_mode"] == mode
+
+
+@pytest.mark.parametrize("expiry_day", [False, True])
+def test_expiry_day_uses_its_own_entry_spread_cap(tmp_path, monkeypatch, expiry_day):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 90)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS", 100)
+    bot = make_entry_bot(tmp_path)  # quote spread is 99.5 bps
+    if expiry_day:
+        bot.master = pd.DataFrame([option_master_row(expiry="2026-11-30")])
+        bot.client.expiry_list.return_value = {
+            "status": "success", "data": {"data": ["2026-11-30"]},
+        }
+        bot.maybe_enter(LONG_SIGNAL, NOW)
+        assert bot.position["entry_controls"]["max_spread_bps"] == 100
+        assert bot.position["entry_controls"]["expiry_day"] is True
+    else:
+        with pytest.raises(paper_live.QuoteRejection, match="spread") as caught:
+            bot.maybe_enter(LONG_SIGNAL, NOW)
+        assert caught.value.context["max_spread_bps"] == 90
+        assert bot.position is None
 
 
 def test_next_expiry_mode_pauses_when_no_later_expiry_is_listed(tmp_path, monkeypatch):

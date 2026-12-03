@@ -259,6 +259,8 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
     "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", integer=True
 )
 PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
+# Entry spread cap on expiry day (nearest listed expiry is today); 0 = use the normal cap.
+PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS")
 PAPER_LIVE_MAX_TRADES_PER_DAY = _paper_nonnegative("PAPER_LIVE_MAX_TRADES_PER_DAY", integer=True)
 # Expiry-day entries when the nearest SENSEX option expiry is today:
 # same = trade the expiring contract, next_expiry = trade the following listed expiry,

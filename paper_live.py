@@ -32,6 +32,7 @@ from config import (
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS,
     PAPER_LIVE_MAX_TRADES_PER_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_EXPIRY_DAY_MODE,
@@ -408,7 +409,7 @@ class QuoteRejection(ValueError):
         self.context = context
 
 
-def quote_rejection_context(item, security_id, side, now, trade_time=None):
+def quote_rejection_context(item, security_id, side, now, trade_time=None, max_spread_bps=None):
     def displayed_price(book_side):
         depth = item.get("depth")
         if not isinstance(depth, dict) or book_side not in depth:
@@ -454,11 +455,14 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
         "ask": ask,
         "spread_points": spread_points,
         "spread_bps": spread_bps,
-        "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+        "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS if max_spread_bps is None else max_spread_bps,
     }
 
 
-def executable_quote(payload, security_id, quantity, now, side=None, details=None):
+def executable_quote(payload, security_id, quantity, now, side=None, details=None,
+                     max_spread_bps=None):
+    if max_spread_bps is None:
+        max_spread_bps = PAPER_LIVE_MAX_SPREAD_BPS
     if quantity <= 0:
         raise ValueError("Invalid option quantity")
     if side not in (None, "buy", "sell"):
@@ -525,11 +529,11 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
     if best_bid is None or best_ask is None or best_bid > best_ask:
         raise ValueError("Invalid or crossed option market")
     spread_bps = (best_ask - best_bid) / ((best_ask + best_bid) / 2) * 10000
-    if side == "buy" and PAPER_LIVE_MAX_SPREAD_BPS and spread_bps > PAPER_LIVE_MAX_SPREAD_BPS:
+    if side == "buy" and max_spread_bps and spread_bps > max_spread_bps:
         raise QuoteRejection(
             "SPREAD_LIMIT",
             f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
-            quote_rejection_context(item, security_id, side, now, trade_time),
+            quote_rejection_context(item, security_id, side, now, trade_time, max_spread_bps),
         )
     if details is not None:
         details.update({
@@ -700,13 +704,16 @@ class PaperLive:
         )
         self._quote_rejection_logs[key] = (now, 0)
 
-    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None):
+    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None,
+              max_spread_bps=None):
         data = self.request_data(
             "quote", self.client.quote_data,
             {OPTION_EXCHANGE_SEGMENT: [int(security_id)]},
         )
         try:
-            return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+            return executable_quote(
+                data, security_id, quantity, datetime.now(IST), side, details, max_spread_bps
+            )
         except QuoteRejection as error:
             self.log_quote_rejection(error, option_side, strike)
             raise
@@ -792,7 +799,12 @@ class PaperLive:
             self._expiries = expiries
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
-        if str(expiry)[:10] == now.date().isoformat() and PAPER_LIVE_EXPIRY_DAY_MODE != "same":
+        expiry_day = str(expiry)[:10] == now.date().isoformat()
+        max_spread_bps = (
+            PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS
+            if expiry_day and PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS else PAPER_LIVE_MAX_SPREAD_BPS
+        )
+        if expiry_day and PAPER_LIVE_EXPIRY_DAY_MODE != "same":
             if PAPER_LIVE_EXPIRY_DAY_MODE == "skip":
                 self.guard_notice(
                     ("skip_expiry", now.date()),
@@ -838,7 +850,7 @@ class PaperLive:
         quote_details = {}
         _, ask, trade_time = self.quote(
             security_id, quantity, "buy", quote_details,
-            option_side=side.upper(), strike=float(strike),
+            option_side=side.upper(), strike=float(strike), max_spread_bps=max_spread_bps,
         )
         entry_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
@@ -857,7 +869,8 @@ class PaperLive:
             "entry_controls": {
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
-                "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+                "max_spread_bps": max_spread_bps,
+                "expiry_day": expiry_day,
                 "max_trades_per_day": PAPER_LIVE_MAX_TRADES_PER_DAY,
                 "expiry_day_mode": PAPER_LIVE_EXPIRY_DAY_MODE,
                 "entry_start_time": (
