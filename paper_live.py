@@ -34,7 +34,7 @@ from config import (
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_MAX_TRADES_PER_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
-    PAPER_LIVE_SKIP_EXPIRY_DAY,
+    PAPER_LIVE_EXPIRY_DAY_MODE,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     OPTION_EXCHANGE_SEGMENT,
@@ -792,12 +792,26 @@ class PaperLive:
             self._expiries = expiries
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
-        if PAPER_LIVE_SKIP_EXPIRY_DAY and str(expiry)[:10] == now.date().isoformat():
+        if str(expiry)[:10] == now.date().isoformat() and PAPER_LIVE_EXPIRY_DAY_MODE != "same":
+            if PAPER_LIVE_EXPIRY_DAY_MODE == "skip":
+                self.guard_notice(
+                    ("skip_expiry", now.date()),
+                    f"Entries paused: nearest expiry {str(expiry)[:10]} is today "
+                    "(PAPER_LIVE_EXPIRY_DAY_MODE=skip)",
+                )
+                return
+            try:
+                expiry = select_active_expiry(expiries, now.date() + timedelta(days=1))
+            except ValueError:
+                self.guard_notice(
+                    ("next_expiry_missing", now.date()),
+                    "Entries paused: expiry day and no later expiry is listed",
+                )
+                return
             self.guard_notice(
-                ("skip_expiry", now.date()),
-                f"Entries paused: nearest expiry {str(expiry)[:10]} is today (PAPER_LIVE_SKIP_EXPIRY_DAY)",
+                ("next_expiry", now.date()),
+                f"Expiry day: entries use next listed expiry {str(expiry)[:10]}",
             )
-            return
         chain = self.request_data(
             "chain", self.client.option_chain, self.index_id, INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
@@ -845,7 +859,7 @@ class PaperLive:
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
                 "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
                 "max_trades_per_day": PAPER_LIVE_MAX_TRADES_PER_DAY,
-                "skip_expiry_day": PAPER_LIVE_SKIP_EXPIRY_DAY,
+                "expiry_day_mode": PAPER_LIVE_EXPIRY_DAY_MODE,
                 "entry_start_time": (
                     PAPER_LIVE_ENTRY_START_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_START_TIME is not None else None
@@ -1062,7 +1076,9 @@ def main():
                     # quote() already logs these rejections with repeat suppression.
                     if not isinstance(error, QuoteRejection):
                         print(f"Market data unavailable: {type(error).__name__}: {error}", flush=True)
-                time.sleep(min(5, max(0, (deadline - datetime.now(IST)).total_seconds())))
+                # Quote API allows 1 req/s; poll faster only while a position needs exits.
+                poll_seconds = 2 if bot.position else 5
+                time.sleep(min(poll_seconds, max(0, (deadline - datetime.now(IST)).total_seconds())))
         except Exception:
             failed = True
             raise

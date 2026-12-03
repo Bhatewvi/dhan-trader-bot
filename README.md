@@ -202,13 +202,16 @@ PAPER_LIVE_MAX_SPREAD_BPS=0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
 PAPER_LIVE_MAX_TRADES_PER_DAY=0
-PAPER_LIVE_SKIP_EXPIRY_DAY=false
+PAPER_LIVE_EXPIRY_DAY_MODE=same
 ```
 
 Zero disables each numeric filter. `PAPER_LIVE_MAX_TRADES_PER_DAY` counts
-saved trades whose entry is on the current IST date. `PAPER_LIVE_SKIP_EXPIRY_DAY`
-blocks new entries when the nearest broker-listed option expiry is today; exits
-of open positions are unaffected. The cooldown applies to the same contract
+saved trades whose entry is on the current IST date. `PAPER_LIVE_EXPIRY_DAY_MODE`
+applies when the nearest broker-listed option expiry is today: `same` trades the
+expiring contract, `next_expiry` trades the next listed expiry (lot size is read
+from that contract's Scrip Master row), and `skip` blocks new entries. Exits of
+open positions are unaffected. While a position is open, exits are polled every
+2 seconds (Market Quote limit is 1 request/second); otherwise every 5 seconds. The cooldown applies to the same contract
 after a stop; the consecutive gross-loss cap stops further entries for the
 session once reached. Both use the saved trade history after resume. Spread
 is measured in basis points of the best-bid/ask midpoint, using the current

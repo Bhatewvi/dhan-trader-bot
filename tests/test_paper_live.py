@@ -105,7 +105,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADES_PER_DAY", 0)
-    monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", "same")
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
@@ -346,6 +346,18 @@ def test_new_numeric_settings_reject_invalid_values(monkeypatch, name, value, in
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
         config._paper_nonnegative(name, integer)
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    ("Next_Expiry", "next_expiry"), ("", "same"), ("weekly", None),
+])
+def test_expiry_day_mode_setting(monkeypatch, value, expected):
+    monkeypatch.setenv("PAPER_LIVE_EXPIRY_DAY_MODE", value)
+    if expected is None:
+        with pytest.raises(ValueError, match="PAPER_LIVE_EXPIRY_DAY_MODE"):
+            config._paper_expiry_day_mode()
+    else:
+        assert config._paper_expiry_day_mode() == expected
 
 
 @pytest.mark.parametrize("value", ["9:30", "24:00", "09:30:01"])
@@ -724,10 +736,10 @@ def test_daily_trade_cap_counts_only_todays_entries(tmp_path, monkeypatch):
     (["2026-11-30", "2026-12-03"], False),
     (["2026-12-03", "2026-12-10"], True),
 ])
-def test_skip_expiry_day_blocks_entries_only_when_nearest_expiry_is_today(
+def test_expiry_day_skip_mode_blocks_entries_only_when_nearest_expiry_is_today(
     tmp_path, monkeypatch, capsys, expiries, enters,
 ):
-    monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", "skip")
     bot = make_entry_bot(tmp_path)
     bot.master = pd.DataFrame([option_master_row(expiry=expiries[0])])
     bot.client.expiry_list.return_value = {"status": "success", "data": {"data": expiries}}
@@ -738,6 +750,32 @@ def test_skip_expiry_day_blocks_entries_only_when_nearest_expiry_is_today(
         bot.client.option_chain.assert_not_called()
         bot.client.quote_data.assert_not_called()
         assert capsys.readouterr().out.count("Entries paused: nearest expiry 2026-11-30") == 1
+
+
+@pytest.mark.parametrize(("mode", "expected_expiry"), [
+    ("next_expiry", "2026-12-03"),
+    ("same", "2026-11-30"),
+])
+def test_expiry_day_mode_selects_contract_expiry(tmp_path, monkeypatch, mode, expected_expiry):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", mode)
+    bot = make_entry_bot(tmp_path)
+    bot.master = pd.DataFrame([option_master_row(expiry=expected_expiry)])
+    bot.client.expiry_list.return_value = {
+        "status": "success", "data": {"data": ["2026-12-03", "2026-11-30"]},
+    }
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.client.option_chain.call_args.args[-1] == expected_expiry
+    assert bot.position["expiry"] == expected_expiry
+    assert bot.position["entry_controls"]["expiry_day_mode"] == mode
+
+
+def test_next_expiry_mode_pauses_when_no_later_expiry_is_listed(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", "next_expiry")
+    bot = make_entry_bot(tmp_path)
+    bot.client.expiry_list.return_value = {"status": "success", "data": {"data": ["2026-11-30"]}}
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    bot.client.option_chain.assert_not_called()
 
 
 def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):

@@ -260,8 +260,17 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
 )
 PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
 PAPER_LIVE_MAX_TRADES_PER_DAY = _paper_nonnegative("PAPER_LIVE_MAX_TRADES_PER_DAY", integer=True)
-# Skip new entries when the nearest SENSEX option expiry is today (expiry-day gamma).
-PAPER_LIVE_SKIP_EXPIRY_DAY = _env_bool("PAPER_LIVE_SKIP_EXPIRY_DAY", False)
+# Expiry-day entries when the nearest SENSEX option expiry is today:
+# same = trade the expiring contract, next_expiry = trade the following listed expiry,
+# skip = no new entries. Open positions always exit normally.
+def _paper_expiry_day_mode():
+    value = os.getenv("PAPER_LIVE_EXPIRY_DAY_MODE", "same").strip().lower() or "same"
+    if value not in {"same", "next_expiry", "skip"}:
+        raise ValueError("PAPER_LIVE_EXPIRY_DAY_MODE must be same, next_expiry or skip")
+    return value
+
+
+PAPER_LIVE_EXPIRY_DAY_MODE = _paper_expiry_day_mode()
 PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
     "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
 )
