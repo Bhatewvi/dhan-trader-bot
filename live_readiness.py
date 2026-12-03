@@ -83,11 +83,12 @@ def main():
 
     print("\n-- Market data --", flush=True)
     try:
+        from config import FUTURES_EXCHANGE_SEGMENT
         from paper_live import load_master, select_future
 
         master = load_master()
         future = select_future(master, datetime.now(IST).date())
-        response = client.quote_data({"NSE_FNO": [int(future)]})
+        response = client.quote_data({FUTURES_EXCHANGE_SEGMENT: [int(future)]})
         if api_success(response):
             print(f"  [OK] Instrument master and futures quote ({future})", flush=True)
         else:
@@ -101,6 +102,9 @@ def main():
     print("  * Real order placement, fills, and rejection handling", flush=True)
     print("  * Live WebSocket feed stability and reconnect behavior", flush=True)
     print("  * Order-guard behavior under real executions", flush=True)
+    print("  * Quote depth update time and real fill quality (NOT_OBSERVED)", flush=True)
+    print("  * Brokerage, taxes, and slippage (NOT_OBSERVED)", flush=True)
+    print("  * Net profitability (UNVERIFIED)", flush=True)
     print("\nEnabling LIVE requires deliberately editing .env guards by hand;", flush=True)
     print("this check never changes them. Strategy profitability is NOT established.", flush=True)
 

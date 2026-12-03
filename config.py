@@ -1,5 +1,5 @@
 """
-Configuration module for NIFTY options trading.
+Configuration module for SENSEX options trading.
 Store sensitive credentials and strategy parameters here.
 """
 
@@ -175,9 +175,11 @@ def preflight_live_auth() -> None:
 # =============================================================================
 # INDEX CONFIGURATION
 # =============================================================================
-INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "NIFTY")
-INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "13")
+INDEX_SYMBOL = os.getenv("INDEX_SYMBOL", "SENSEX")
+INDEX_SECURITY_ID = os.getenv("INDEX_SECURITY_ID", "").strip()
 INDEX_EXCHANGE_SEGMENT = os.getenv("INDEX_EXCHANGE_SEGMENT", "IDX_I")
+OPTION_EXCHANGE_SEGMENT = os.getenv("OPTION_EXCHANGE_SEGMENT", "BSE_FNO")
+FUTURES_EXCHANGE_SEGMENT = os.getenv("FUTURES_EXCHANGE_SEGMENT", "BSE_FNO")
 FEED_MODE = os.getenv("FEED_MODE", "PAPER").strip().upper()
 WS_SUBSCRIPTION_MODE = os.getenv("WS_SUBSCRIPTION_MODE", "FULL").strip().upper()
 DHAN_TOKEN_REFRESH_LEAD_SECONDS = _env_int(
@@ -191,8 +193,8 @@ DHAN_PERSIST_TOKEN_TO_ENV = _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False)
 # =============================================================================
 # POSITION SIZING
 # =============================================================================
-LOT_SIZE = _env_int("LOT_SIZE", 65)
-STRIKE_INTERVAL = _env_int("STRIKE_INTERVAL", 50)
+LOT_SIZE = _env_int("LOT_SIZE", 0)
+STRIKE_INTERVAL = _env_int("STRIKE_INTERVAL", 100)
 NUM_LOTS = _env_int("NUM_LOTS", 2)  # Number of lots to trade
 QUANTITY = LOT_SIZE * NUM_LOTS  # Total quantity per trade
 
@@ -213,8 +215,15 @@ RSI_OVERSOLD = _env_float("RSI_OVERSOLD", 40)  # Short signal threshold
 # =============================================================================
 # RISK MANAGEMENT
 # =============================================================================
-STOP_LOSS_POINTS = _env_float("STOP_LOSS_POINTS", 20.0)
-TARGET_POINTS = _env_float("TARGET_POINTS", 40.0)
+# Stop, target, trigger, and trail distances are option-premium points.
+STOP_LOSS_POINTS = _env_float("STOP_LOSS_POINTS", 15.0)
+TARGET_POINTS = _env_float("TARGET_POINTS", 25.0)
+TRAILING_STOP_ACTIVATION_POINTS = _env_float(
+    "TRAILING_STOP_ACTIVATION_POINTS", 20.0
+)
+TRAILING_STOP_DISTANCE_POINTS = _env_float(
+    "TRAILING_STOP_DISTANCE_POINTS", 5.0
+)
 SLIPPAGE_BUFFER = _env_float("SLIPPAGE_BUFFER", 5.0)
 MAX_DAILY_LOSS = _env_float("MAX_DAILY_LOSS", 5000.0)
 MAX_POSITIONS = _env_int("MAX_POSITIONS", 1)
@@ -243,17 +252,6 @@ def _paper_entry_time(name: str):
         raise ValueError(f"{name} must be empty or a valid HH:MM") from error
 
 
-def _paper_atr_multipliers():
-    stop = _paper_nonnegative("PAPER_LIVE_ATR_STOP_MULTIPLIER")
-    target = _paper_nonnegative("PAPER_LIVE_ATR_TARGET_MULTIPLIER")
-    if (stop > 0) != (target > 0):
-        raise ValueError(
-            "PAPER_LIVE_ATR_STOP_MULTIPLIER and PAPER_LIVE_ATR_TARGET_MULTIPLIER "
-            "must be enabled together or both left at 0"
-        )
-    return stop, target
-
-
 PAPER_LIVE_STOP_COOLDOWN_SECONDS = _paper_nonnegative(
     "PAPER_LIVE_STOP_COOLDOWN_SECONDS", integer=True
 )
@@ -265,7 +263,6 @@ PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION = _env_bool(
     "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False
 )
 PAPER_LIVE_STEP_TRAIL_ENABLED = _env_bool("PAPER_LIVE_STEP_TRAIL_ENABLED", True)
-PAPER_LIVE_ATR_STOP_MULTIPLIER, PAPER_LIVE_ATR_TARGET_MULTIPLIER = _paper_atr_multipliers()
 PAPER_LIVE_ENTRY_START_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_START_TIME")
 PAPER_LIVE_ENTRY_END_TIME = _paper_entry_time("PAPER_LIVE_ENTRY_END_TIME")
 if (
@@ -278,8 +275,8 @@ if (
 # =============================================================================
 # RATE LIMITING
 # =============================================================================
-MAX_ORDERS_PER_SECOND = 25  # Dhan API limit
-ORDER_THROTTLE_SECONDS = 0.05  # Minimum time between orders (1/20 sec)
+MAX_ORDERS_PER_SECOND = 10  # DhanHQ v2 order API limit
+ORDER_THROTTLE_SECONDS = 0.1  # Minimum time between orders
 SL_UPDATE_MIN_POINTS = 5.0  # Minimum price move before updating SL
 SL_UPDATE_MIN_INTERVAL = 2.0  # Minimum seconds between SL updates
 
@@ -319,6 +316,7 @@ LOG_FILE = os.getenv("LOG_FILE", "logs/trading.log")
 # =============================================================================
 EXCHANGE_NSE = "NSE"
 EXCHANGE_NSE_FNO = "NSE_FNO"
+EXCHANGE_BSE_FNO = "BSE_FNO"
 EXCHANGE_IDX = "IDX_I"
 
 

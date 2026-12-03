@@ -1,5 +1,5 @@
 """
-Market Feed Handler for NIFTY options trading.
+Market Feed Handler for SENSEX options trading.
 Manages WebSocket connection to Dhan for real-time market data.
 """
 
@@ -75,15 +75,23 @@ class MarketFeedHandler:
         logger.info(f"Added instrument: {security_id} on exchange {exchange}")
 
     def add_index(self, security_id: str = INDEX_SECURITY_ID):
-        """Add the configured NIFTY index for subscription."""
+        """Add the configured index for subscription."""
         # Index is on IDX segment
         self.instruments.append((MarketFeed.IDX, security_id, MarketFeed.Full))
         logger.info(f"Added index: {security_id}")
 
     def add_option(self, security_id: str):
         """Add an option contract for subscription."""
-        self.instruments.append((MarketFeed.NSE_FNO, security_id, MarketFeed.Full))
+        self.instruments.append((MarketFeed.BSE_FNO, security_id, MarketFeed.Full))
         logger.info(f"Added option: {security_id}")
+
+    async def subscribe_option(self, security_id: str) -> None:
+        """Subscribe to the active SENSEX option contract."""
+        await self.subscribe([(MarketFeed.BSE_FNO, security_id, MarketFeed.Full)])
+
+    async def unsubscribe_option(self, security_id: str) -> None:
+        """Unsubscribe from the active SENSEX option contract."""
+        await self.unsubscribe([(MarketFeed.BSE_FNO, security_id, MarketFeed.Full)])
 
     async def _process_message(self, message: dict) -> None:
         """
@@ -332,7 +340,7 @@ class MockMarketFeed(MarketFeedHandler):
                 self._price += change
 
                 tick = Tick(
-                    security_id=INDEX_SECURITY_ID,
+                    security_id=INDEX_SECURITY_ID or "PAPER_INDEX",
                     ltp=self._price,
                     timestamp=datetime.now(ZoneInfo("Asia/Kolkata")),
                     volume=random.randint(100, 1000),

@@ -1,5 +1,5 @@
 """
-Utility functions for NIFTY options trading.
+Utility functions for SENSEX options trading.
 Includes expiry calculation, throttling, logging, and helper functions.
 """
 
@@ -80,7 +80,7 @@ logger = setup_logging()
 
 def get_next_weekly_expiry(reference_date: Optional[datetime] = None) -> datetime:
     """
-    Calculate the next Tuesday expiry for paper-only mock option tokens.
+    Calculate the next Thursday expiry for paper-only mock option tokens.
 
     Live contracts use the expiry list returned by the exchange API.
 
@@ -88,19 +88,19 @@ def get_next_weekly_expiry(reference_date: Optional[datetime] = None) -> datetim
         reference_date: Date to calculate from (default: today)
 
     Returns:
-        datetime: Next Tuesday expiry date
+        datetime: Next Thursday expiry date
     """
     if reference_date is None:
         reference_date = datetime.now()
 
-    # Tuesday is weekday 1 (Monday=0, Tuesday=1)
-    days_until_tuesday = (1 - reference_date.weekday()) % 7
+    # Thursday is weekday 3 (Monday=0, Thursday=3)
+    days_until_thursday = (3 - reference_date.weekday()) % 7
 
-    # If today is Tuesday after market hours, get next week's expiry
-    if days_until_tuesday == 0 and reference_date.hour >= 15:
-        days_until_tuesday = 7
+    # If today is Thursday after market hours, use the next weekly date.
+    if days_until_thursday == 0 and reference_date.hour >= 15:
+        days_until_thursday = 7
 
-    expiry_date = reference_date + timedelta(days=days_until_tuesday)
+    expiry_date = reference_date + timedelta(days=days_until_thursday)
 
     # Return date at market close time
     return expiry_date.replace(hour=15, minute=30, second=0, microsecond=0)

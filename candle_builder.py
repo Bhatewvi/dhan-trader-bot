@@ -1,5 +1,5 @@
 """
-Candle Builder for NIFTY options trading.
+Candle Builder for index-option trading.
 Aggregates tick data into OHLCV candles.
 """
 

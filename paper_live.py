@@ -1,7 +1,6 @@
-"""Paper-only NIFTY options simulation using Dhan market data."""
+"""Paper-only SENSEX options simulation using Dhan market data."""
 
 import argparse
-import io
 import json
 import math
 import os
@@ -24,13 +23,11 @@ from dhanhq.dhan_http import DhanHTTP
 from auth import TransientAuthError, verify_profile
 from config import (
     INDEX_EXCHANGE_SEGMENT,
-    INDEX_SECURITY_ID,
     INDEX_SYMBOL,
+    FUTURES_EXCHANGE_SEGMENT,
     MAX_DAILY_LOSS,
     MAX_POSITION_HOLD_MINUTES,
     NUM_LOTS,
-    PAPER_LIVE_ATR_STOP_MULTIPLIER,
-    PAPER_LIVE_ATR_TARGET_MULTIPLIER,
     PAPER_LIVE_ENTRY_END_TIME,
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
@@ -38,19 +35,26 @@ from config import (
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
+    OPTION_EXCHANGE_SEGMENT,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
+    TRAILING_STOP_ACTIVATION_POINTS,
+    TRAILING_STOP_DISTANCE_POINTS,
     TRADING_END_TIME,
     get_dhan_context,
 )
 from indicators import get_latest_indicators
+from instruments import (
+    load_scrip_master,
+    resolve_future_security_id,
+    resolve_index_security_id,
+    resolve_option_metadata,
+)
 from utils import logger, select_active_expiry, trading_deadline
 
 IST = ZoneInfo("Asia/Kolkata")
-MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
@@ -276,43 +280,15 @@ def session_window(now):
 
 
 def load_master():
-    response = requests.get(MASTER_URL, timeout=30, allow_redirects=False)
-    response.raise_for_status()
-    if response.is_redirect:
-        raise RuntimeError("Instrument master redirected; refusing unexpected endpoint")
-    return pd.read_csv(io.BytesIO(response.content), dtype=str, low_memory=False)
+    return load_scrip_master()
 
 
 def select_future(master, today):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "NSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "FUTIDX")
-        & master["SEM_TRADING_SYMBOL"].str.startswith(
-            f"{INDEX_SYMBOL}-", na=False
-        )
-    ].copy()
-    rows["expiry"] = pd.to_datetime(rows["SEM_EXPIRY_DATE"], errors="coerce")
-    rows = rows[rows["expiry"].dt.date >= today].sort_values("expiry")
-    if rows.empty:
-        raise RuntimeError("No current NIFTY futures contract in instrument master")
-    return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"])
+    return resolve_future_security_id(master, INDEX_SYMBOL, today)
 
 
 def option_lot_size(master, security_id):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "NSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "OPTIDX")
-        & (master["SEM_SMST_SECURITY_ID"] == str(security_id))
-        & master["SEM_TRADING_SYMBOL"].str.startswith(
-            f"{INDEX_SYMBOL}-", na=False
-        )
-    ]
-    if len(rows) != 1:
-        raise RuntimeError("Option contract is missing or ambiguous in instrument master")
-    lot = float(rows.iloc[0]["SEM_LOT_UNITS"])
-    if not math.isfinite(lot) or lot <= 0 or not lot.is_integer():
-        raise RuntimeError("Invalid option lot size in instrument master")
-    return int(lot)
+    return resolve_option_metadata(master, security_id, INDEX_SYMBOL)["lot_size"]
 
 
 class DhanTransientDataError(RuntimeError):
@@ -486,7 +462,7 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
     if side not in (None, "buy", "sell"):
         raise ValueError("Invalid order side")
     try:
-        item = payload["data"]["NSE_FNO"][str(security_id)]
+        item = payload["data"][OPTION_EXCHANGE_SEGMENT][str(security_id)]
         if not isinstance(item, dict):
             raise TypeError("Invalid option quote")
     except (KeyError, TypeError) as error:
@@ -557,6 +533,7 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
             "best_ask": best_ask, "spread_bps": spread_bps,
+            "depth_update_time": "NOT_OBSERVED",
         })
     return bid, ask, trade_time
 
@@ -573,25 +550,6 @@ def signal_side(indicators):
     if close < ema and close < vwap and rsi < RSI_OVERSOLD:
         return "pe"
     return None
-
-
-def latest_atr(frame, period=14):
-    """Average true range of completed futures candles; None when unavailable."""
-    if len(frame) < period + 1:
-        return None
-    previous_close = frame["Close"].shift(1)
-    true_range = pd.concat(
-        [
-            frame["High"] - frame["Low"],
-            (frame["High"] - previous_close).abs(),
-            (frame["Low"] - previous_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    value = true_range.iloc[1:].rolling(period).mean().iloc[-1]
-    if not math.isfinite(value) or value <= 0:
-        return None
-    return float(value)
 
 
 def save_report(path, report):
@@ -613,13 +571,14 @@ def save_report(path, report):
 
 class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
-                 entry_deadline=None):
+                 entry_deadline=None, index_id=None):
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._expiries = None
         self.master = master
         self.future = future
+        self.index_id = index_id
         self.report_path = report_path
         self.report = resume_report if resume_report is not None else {
             "mode": "PAPER_LIVE_DATA",
@@ -627,6 +586,14 @@ class PaperLive:
             "started_at": datetime.now(IST).isoformat(),
             "futures_security_id": future,
             "live_orders_enabled": False,
+            "unverified_live_items": {
+                "live_quote_validation": "UNVERIFIED",
+                "depth_update_time": "NOT_OBSERVED",
+                "broker_fills": "NOT_OBSERVED",
+                "brokerage_taxes_slippage": "NOT_OBSERVED",
+                "net_profitability": "UNVERIFIED",
+                "scrip_master_live_validation": "UNVERIFIED",
+            },
             "fill_model": "buy asks and sell bids using displayed depth and quantity",
             "limitations": [
                 "Simulated fills are not guaranteed executions.",
@@ -732,7 +699,10 @@ class PaperLive:
         self._quote_rejection_logs[key] = (now, 0)
 
     def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None):
-        data = self.request_data("quote", self.client.quote_data, {"NSE_FNO": [int(security_id)]})
+        data = self.request_data(
+            "quote", self.client.quote_data,
+            {OPTION_EXCHANGE_SEGMENT: [int(security_id)]},
+        )
         try:
             return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
         except QuoteRejection as error:
@@ -773,7 +743,7 @@ class PaperLive:
                 return (now - stopped).total_seconds() < PAPER_LIVE_STOP_COOLDOWN_SECONDS
         return False
 
-    def maybe_enter(self, indicators, now, previous_indicators=None, atr=None):
+    def maybe_enter(self, indicators, now, previous_indicators=None):
         if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
             return
         entry_check_now = datetime.now(IST)
@@ -786,16 +756,11 @@ class PaperLive:
         if (PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION
                 and signal_side(previous_indicators) == side):
             return
-        stop_points, target_points = STOP_LOSS_POINTS, TARGET_POINTS
-        if PAPER_LIVE_ATR_STOP_MULTIPLIER:
-            if atr is None:
-                print("Entry skipped: ATR unavailable for volatility-scaled stops", flush=True)
-                return
-            stop_points = PAPER_LIVE_ATR_STOP_MULTIPLIER * atr
-            target_points = PAPER_LIVE_ATR_TARGET_MULTIPLIER * atr
+        if self.index_id is None:
+            self.index_id = int(resolve_index_security_id(self.master, INDEX_SYMBOL))
         if self._expiries is None:
             expiries = self.request_data(
-                "data", self.client.expiry_list, INDEX_ID, INDEX_EXCHANGE_SEGMENT
+                "data", self.client.expiry_list, self.index_id, INDEX_EXCHANGE_SEGMENT
             ).get("data")
             if not isinstance(expiries, list):
                 raise ValueError("Invalid option expiry response")
@@ -803,7 +768,7 @@ class PaperLive:
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
         chain = self.request_data(
-            "chain", self.client.option_chain, INDEX_ID, INDEX_EXCHANGE_SEGMENT, expiry
+            "chain", self.client.option_chain, self.index_id, INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
         if not isinstance(chain, dict) or not chain.get("oc"):
             raise ValueError("Invalid option chain")
@@ -812,9 +777,17 @@ class PaperLive:
             raise ValueError("Invalid index price in option chain")
         strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
         security_id = str(chain["oc"][strike][side]["security_id"])
+        contract = resolve_option_metadata(
+            self.master,
+            security_id,
+            INDEX_SYMBOL,
+            expected_expiry=expiry,
+            expected_strike=float(strike),
+            expected_option_type=side.upper(),
+        )
         if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
             return
-        quantity = option_lot_size(self.master, security_id) * NUM_LOTS
+        quantity = contract["lot_size"] * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
         quote_details = {}
@@ -830,6 +803,9 @@ class PaperLive:
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
             "side": side.upper(), "quantity": quantity, "entry_price": ask,
+            "lot_size": contract["lot_size"], "tick_size": contract["tick_size"],
+            "contract_expiry": contract["expiry"],
+            "contract_option_type": contract["option_type"],
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
@@ -846,16 +822,16 @@ class PaperLive:
                     if PAPER_LIVE_ENTRY_END_TIME is not None else None
                 ),
                 "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
-                "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
-                "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
-                "futures_atr": atr,
-                "stop_points": round(stop_points, 4),
-                "target_points": round(target_points, 4),
+                "stop_points": STOP_LOSS_POINTS,
+                "target_points": TARGET_POINTS,
+                "trailing_activation_points": TRAILING_STOP_ACTIVATION_POINTS,
+                "trailing_distance_points": TRAILING_STOP_DISTANCE_POINTS,
+                "price_basis": "active option premium points",
                 "step_trail_enabled": PAPER_LIVE_STEP_TRAIL_ENABLED,
             },
             "step_trail": {"peak_bid": None, "stop_price": None},
-            "stop_loss": max(0.05, ask - stop_points),
-            "target": ask + target_points,
+            "stop_loss": max(contract["tick_size"], ask - STOP_LOSS_POINTS),
+            "target": ask + TARGET_POINTS,
         }
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
@@ -887,10 +863,9 @@ class PaperLive:
         entry = Decimal(str(position["entry_price"]))
         gain = Decimal(str(peak)) - entry
         event = None
-        if gain >= Decimal("25"):
-            steps = (gain - Decimal("25")) // Decimal("5")
+        if gain >= Decimal(str(TRAILING_STOP_ACTIVATION_POINTS)):
             floor = max(
-                float(entry + Decimal("20") + steps * Decimal("5")),
+                float(Decimal(str(peak)) - Decimal(str(TRAILING_STOP_DISTANCE_POINTS))),
                 position["stop_loss"],
             )
             if trail["stop_price"] is None or floor > trail["stop_price"]:
@@ -952,7 +927,7 @@ class PaperLive:
     def candles(self, now):
         today = now.date()
         data = self.request_data("data", self.client.intraday_minute_data,
-            self.future, "NSE_FNO", "FUTIDX", today.isoformat(),
+            self.future, FUTURES_EXCHANGE_SEGMENT, "FUTIDX", today.isoformat(),
             (today + timedelta(days=1)).isoformat(), interval=1,
         )
         frame = completed_candles(data, now)
@@ -965,8 +940,7 @@ class PaperLive:
                 get_latest_indicators(frame.iloc[:-1])
                 if PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION and len(frame) > 1 else None
             )
-            atr = latest_atr(frame) if PAPER_LIVE_ATR_STOP_MULTIPLIER else None
-            self.maybe_enter(indicators, now, previous, atr)
+            self.maybe_enter(indicators, now, previous)
         self.last_candle = latest
         self.report["last_completed_candle"] = latest.isoformat()
         self.persist()
@@ -1027,6 +1001,7 @@ def main():
             print("Paper session stopped before data became available", flush=True)
             return
         future = select_future(master, now.date())
+        index_id = resolve_index_security_id(master, INDEX_SYMBOL)
         if resume_report is not None and resume_report.get("futures_security_id") != future:
             raise RuntimeError("Existing report uses a different futures contract; reconcile it first")
         report_path = report_path or REPORT_DIR / f"paper_live_{now:%Y%m%d_%H%M%S}.json"
@@ -1038,7 +1013,7 @@ def main():
         )
         bot = PaperLive(
             client, master, future, report_path, resume_report,
-            entry_deadline=deadline,
+            entry_deadline=deadline, index_id=int(index_id),
         )
         next_candle_check = 0.0
         failed = False

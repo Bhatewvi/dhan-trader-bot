@@ -1,6 +1,6 @@
-# 🏦 NIFTY Scalping Bot
+# 🏦 SENSEX Scalping Bot
 
-A high-frequency scalping bot for NIFTY options using the [DhanHQ API](https://dhanhq.co/). Built with Python's async/await architecture for efficient, event-driven trading.
+A high-frequency scalping bot for SENSEX options using the [DhanHQ API v2](https://docs.dhanhq.co/api/v2/). Instrument IDs, BSE F&O contracts, lot sizes, ticks, strikes and expiries are resolved from Dhan's instrument master and option-chain APIs.
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
@@ -14,14 +14,14 @@ A high-frequency scalping bot for NIFTY options using the [DhanHQ API](https://d
 
 ## 📋 Features
 
-- **High-Frequency Scalping** - Optimized for quick entry/exit on NIFTY options
+- **High-Frequency Scalping** - Optimized for quick entry/exit on SENSEX options
 - **Async Event-Driven Architecture** - Efficient processing with asyncio queues
 - **Indicator Strategy** - Combines EMA, RSI, and candle-derived session VWAP
 - **Real-Time Candle Building** - Constructs OHLCV candles from tick data
 - **WebSocket Market Feed** - Live streaming data via DhanHQ WebSocket
 - **Risk Management** - Configurable stop-loss, targets, and trailing stops
 - **Paper Trading Mode** - Test strategies without risking real money
-- **Rate Limit Handling** - Respects API rate limits (25 orders/second)
+- **Rate Limit Handling** - Spaces requests within DhanHQ v2 rate limits
 
 ## 🏗️ Architecture
 
@@ -148,8 +148,8 @@ python main.py
 python paper_live.py
 ```
 
-This separate paper-only runner uses completed NIFTY futures candles for
-EMA/RSI and candle-derived session VWAP, and simulates NIFTY option
+This separate paper-only runner uses completed SENSEX futures candles on
+`BSE_FNO` for EMA/RSI and candle-derived session VWAP, and simulates SENSEX option
 entries and exits using the displayed ask and bid depth. It never submits
 broker orders. It requires a Dhan data subscription and valid credentials, and
 runs until **15:00 IST every trading day**, or the configured trading end time
@@ -165,16 +165,18 @@ The futures-based strategy is different from the index strategy.
 It rejects incomplete session history, stale last-trade timestamps, and
 insufficient displayed liquidity.
 
-Option expiry selection uses Dhan's current NIFTY expiry list rather than a
-hard-coded weekday, so broker-provided holiday adjustments are honored. The
-paper live-data runner reads option lot units from the instrument master;
-`LOT_SIZE` and `STRIKE_INTERVAL` configure the main bot.
+Option expiry selection uses Dhan's current SENSEX expiry list rather than a
+hard-coded weekday, so broker-provided holiday adjustments are honored. SENSEX
+weekly expiries are typically Thursdays, but the broker expiry list is
+authoritative. Index IDs resolve from `IDX_I`; options and futures use
+`BSE_FNO`. The selected option contract's lot units, tick size, expiry, strike
+and CE/PE type are read from the instrument master. Contract metadata, not a
+fixed setting, determines lot size.
 
-Session reports are written under `artifacts/<INDEX_SYMBOL>/`, keeping NIFTY
-and BANKNIFTY sessions separate. They include losing as well as winning trades
-and gross simulated P&L. Quote depth timestamps, actual fills,
-brokerage, taxes and additional slippage are not verified or modeled, so net
-profitability is unknown. A position that cannot be priced at shutdown remains
+Session reports are written under `artifacts/<INDEX_SYMBOL>/`. They include losing as well as winning trades
+and gross simulated P&L. Quote depth update times, broker fills, brokerage,
+taxes and additional slippage are `NOT_OBSERVED`; live quote validity and net
+profitability remain `UNVERIFIED`. A position that cannot be priced at shutdown remains
 open in the report rather than being assigned a fabricated exit. Resume such a
 same-day session by starting the runner again. It restores the day's report,
 open position, and realized loss limit. It waits until 09:15 IST if started
@@ -215,12 +217,11 @@ timestamps.
 
 ### PAPER LIVE DATA step trail
 
-`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium step
-trail only in menu 6/7. Before a verified full-quantity executable sell bid
-reaches entry +25 points, the initial stop is unchanged. At +25, the trailing
-floor arms at entry +20; at +30 it rises to +25; at +35 it rises to +30.
-Higher observed peaks ratchet in whole 5-point steps, never downward. The
-existing target (normally +40), initial stop (normally -20), 30-minute hold,
+`PAPER_LIVE_STEP_TRAIL_ENABLED=true` (default) enables the option-premium trail
+only in menu 6/7. Once the verified option bid reaches entry +20 points, the
+stop activates 5 points behind the observed favorable high-water mark and
+ratchets upward only; it never widens. The target (+25) and initial stop (-15),
+30-minute hold,
 15:00 IST cutoff, quantity, and all quote-validity/depth checks remain in force.
 No new market-data requests or scaling into positions are added.
 
@@ -262,23 +263,21 @@ redirect the application log to a temporary file before importing the bot.
 Already-running processes will retain their old logging until a later restart;
 editing these files does not hot-reload or restart them.
 
-Two further opt-in entry refinements (also disabled by default):
+An optional entry-state filter is disabled by default:
 
 ```text
 PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION=false
-PAPER_LIVE_ATR_STOP_MULTIPLIER=0
-PAPER_LIVE_ATR_TARGET_MULTIPLIER=0
 ```
 
 With the transition gate on, a new entry requires the signal state of the
 latest completed candle to differ from the previous completed candle's state,
 suppressing repeated entries while an already-established state persists.
-The ATR multipliers replace the fixed stop/target points with multiples of
-the futures 14-period one-minute average true range; both must be set
-together, entries are skipped when ATR is not yet computable, and the
-futures-point ATR is applied directly to the option premium without a delta
-adjustment (an unmodeled approximation). Exits are never blocked by either
-control, and indicator math is unchanged.
+This filter does not change indicator or exit math. Stop-loss, target, trail
+activation, and trail distance are configurable as option-premium points with
+`STOP_LOSS_POINTS=15`, `TARGET_POINTS=25`,
+`TRAILING_STOP_ACTIVATION_POINTS=20`, and
+`TRAILING_STOP_DISTANCE_POINTS=5`. The main option manager uses the same
+premium-only risk rules.
 
 The runner spaces quote, historical-data and option-chain requests and retries
 `RL001` with backoff; it caches the expiry list, not executable quotes. These
@@ -286,6 +285,24 @@ limits are process-local, not account-wide: other clients can still exhaust
 the shared quota. No fees or additional slippage are assumed. These controls
 do not establish profitability, and changing them requires restarting the
 paper runner after its current session is safely stopped or finished.
+
+### DhanHQ v2 instrument and API mapping
+
+The [DhanHQ v2 instrument guide](https://docs.dhanhq.co/api/v2/instruments)
+identifies `SEM_LOT_UNITS`/`LOT_SIZE`, `SEM_TICK_SIZE`/`TICK_SIZE`,
+`SEM_EXPIRY_DATE`/`SM_EXPIRY_DATE`, `SEM_STRIKE_PRICE`/`STRIKE_PRICE`, and
+`SEM_OPTION_TYPE`/`OPTION_TYPE` as contract metadata. The [v2 Annexure](https://docs.dhanhq.co/api/v2/annexure)
+maps `IDX_I` to index values and `BSE_FNO` to BSE futures and options. The
+[Option Chain API](https://docs.dhanhq.co/api/v2/option-chain) supplies the
+active expiry's option security IDs; selected IDs are checked against the
+instrument master before a paper position is created.
+
+The [v2 rate limits](https://docs.dhanhq.co/api/v2/rate-limits) are respected:
+Data APIs at most 5 requests/second and 100,000/day, Market Quote at most 1
+request/second, Option Chain at most 1 request per 3 seconds per
+underlying/expiry and 10 unique scrips per 8 seconds, and Order APIs at most
+10 requests/second. `RL001` is retried with backoff. These local throttles do
+not coordinate other clients using the same account.
 
 **Live Trading Mode (not validated; do not use):**
 ```bash
@@ -456,11 +473,16 @@ Edit `config.py` to customize:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `PAPER_TRADING` | `True` | Enable/disable paper trading |
-| `LOT_SIZE` | `65` | NIFTY lot size used by the configured bot |
-| `STRIKE_INTERVAL` | `50` | NIFTY strike spacing |
+| `INDEX_SYMBOL` | `SENSEX` | Underlying resolved from Dhan's instrument master |
+| `INDEX_EXCHANGE_SEGMENT` | `IDX_I` | Index segment |
+| `OPTION_EXCHANGE_SEGMENT` | `BSE_FNO` | SENSEX options segment |
+| `FUTURES_EXCHANGE_SEGMENT` | `BSE_FNO` | SENSEX futures reference segment |
+| `STRIKE_INTERVAL` | `100` | Main bot ATM strike rounding; option contract metadata remains authoritative |
 | `NUM_LOTS` | `2` | Number of lots per trade |
-| `STOP_LOSS_POINTS` | `20.0` | Stop loss in points |
-| `TARGET_POINTS` | `40.0` | Target profit in points |
+| `STOP_LOSS_POINTS` | `15.0` | Stop loss in option-premium points |
+| `TARGET_POINTS` | `25.0` | Target in option-premium points |
+| `TRAILING_STOP_ACTIVATION_POINTS` | `20.0` | Option-premium favorable move to activate trailing |
+| `TRAILING_STOP_DISTANCE_POINTS` | `5.0` | Option-premium distance behind high-water mark |
 | `MAX_DAILY_LOSS` | `5000.0` | Maximum daily loss (INR) |
 | `CANDLE_TIMEFRAME_SECONDS` | `60` | Candle period (1 min) |
 | `EMA_PERIOD` | `9` | EMA indicator period |
@@ -510,7 +532,7 @@ LIVE trading.
 - Maximum 1 position at a time
 - Fixed stop-loss and target levels
 - Daily loss limit enforcement
-- Rate limit compliance (25 orders/second)
+- Rate limit compliance (10 order API requests/second; data/quote/option-chain requests are separately throttled)
 - Graceful shutdown with position closing
 
 ## 📝 Logging

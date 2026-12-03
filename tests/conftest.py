@@ -12,3 +12,20 @@ import tempfile
 os.environ.setdefault(
     "LOG_FILE", os.path.join(tempfile.gettempdir(), "dhan_trader_bot_test.log")
 )
+os.environ.update({
+    "TRADING_MODE": "PAPER",
+    "INDEX_SYMBOL": "SENSEX",
+    "INDEX_SECURITY_ID": "",
+    "INDEX_EXCHANGE_SEGMENT": "IDX_I",
+    "OPTION_EXCHANGE_SEGMENT": "BSE_FNO",
+    "FUTURES_EXCHANGE_SEGMENT": "BSE_FNO",
+    "STRIKE_INTERVAL": "100",
+    "STOP_LOSS_POINTS": "15.0",
+    "TARGET_POINTS": "25.0",
+    "TRAILING_STOP_ACTIVATION_POINTS": "20.0",
+    "TRAILING_STOP_DISTANCE_POINTS": "5.0",
+    "LIVE_TRADING_MODE": "false",
+    "ALLOW_LIVE_ORDERS": "false",
+    "LIVE_FEED_VALIDATED": "false",
+    "LIVE_ORDER_GUARD_VALIDATED": "false",
+})

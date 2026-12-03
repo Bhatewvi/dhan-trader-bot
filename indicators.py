@@ -1,5 +1,5 @@
 """
-Technical indicators for NIFTY options trading.
+Technical indicators for index-option trading.
 Uses TA-Lib for high-performance indicator calculation.
 """
 

@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+from pathlib import Path
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -71,6 +72,87 @@ def test_live_order_manager_is_not_constructed_without_guards():
 
     with pytest.raises(RuntimeError, match="fail-closed"):
         OrderManager(paper_trading=False)
+
+
+def test_sensex_env_example_has_paper_defaults_blank_credentials_and_fixed_risk():
+    values = {}
+    for line in (Path(__file__).resolve().parents[1] / ".env.example").read_text().splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+    assert values["TRADING_MODE"] == "PAPER"
+    assert values["PAPER_TRADING"] == "true"
+    for flag in (
+        "LIVE_TRADING_MODE", "ALLOW_LIVE_ORDERS",
+        "LIVE_FEED_VALIDATED", "LIVE_ORDER_GUARD_VALIDATED",
+    ):
+        assert values[flag] == "false"
+    for credential in (
+        "DHAN_CLIENT_ID", "DHAN_ACCESS_TOKEN", "DHAN_PIN",
+        "DHAN_TOTP_CODE", "DHAN_TOTP_SECRET",
+    ):
+        assert values[credential] == ""
+    assert values["INDEX_SYMBOL"] == "SENSEX"
+    assert values["INDEX_EXCHANGE_SEGMENT"] == "IDX_I"
+    assert values["OPTION_EXCHANGE_SEGMENT"] == "BSE_FNO"
+    assert values["FUTURES_EXCHANGE_SEGMENT"] == "BSE_FNO"
+    assert values["STOP_LOSS_POINTS"] == "15.0"
+    assert values["TARGET_POINTS"] == "25.0"
+    assert values["TRAILING_STOP_ACTIVATION_POINTS"] == "20.0"
+    assert values["TRAILING_STOP_DISTANCE_POINTS"] == "5.0"
+
+
+def test_main_option_trailing_stop_activates_at_twenty_and_never_widens(monkeypatch):
+    import order_manager
+    from order_manager import OrderManager
+
+    monkeypatch.setattr(order_manager, "TRAILING_STOP_ENABLED", True)
+
+    async def run():
+        manager = OrderManager.__new__(OrderManager)
+        position = SimpleNamespace(
+            entry_price=100.0, stop_loss=85.0, target=125.0, trailing_peak=None,
+        )
+        manager._current_position = position
+        await manager.update_trailing_sl(119.99)
+        assert position.stop_loss == 85.0
+        await manager.update_trailing_sl(120.0)
+        assert position.stop_loss == 115.0
+        await manager.update_trailing_sl(130.0)
+        assert position.stop_loss == 125.0
+        await manager.update_trailing_sl(126.0)
+        assert position.stop_loss == 125.0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("price", "reason"), [(85.0, "STOP_LOSS"), (125.0, "TARGET")]
+)
+def test_order_manager_option_premium_stop_and_target(price, reason):
+    from order_manager import OrderManager
+    from models import OptionType, Position
+
+    async def run():
+        manager = OrderManager.__new__(OrderManager)
+        position = Position(
+            security_id="OPTION",
+            symbol="SENSEX 84000 CE",
+            option_type=OptionType.CALL,
+            strike=84000,
+            quantity=20,
+            entry_price=100.0,
+            entry_time=datetime.now(),
+            order_id="paper-order",
+            stop_loss=85.0,
+            target=125.0,
+        )
+        manager._current_position = position
+        manager._exit_position = AsyncMock()
+        await manager.check_exit_conditions(price)
+        manager._exit_position.assert_awaited_once_with(price, reason)
+
+    asyncio.run(run())
 
 
 def test_paper_end_stops_entries_and_writes_summary(tmp_path, monkeypatch):

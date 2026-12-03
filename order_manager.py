@@ -1,5 +1,5 @@
 """
-Order Manager for NIFTY options trading.
+Order Manager for SENSEX options trading.
 Handles order execution, position tracking, and risk management.
 """
 
@@ -15,9 +15,11 @@ from config import (
     INDEX_SYMBOL,
     INDEX_EXCHANGE_SEGMENT,
     INDEX_SECURITY_ID,
+    OPTION_EXCHANGE_SEGMENT,
     MAX_DAILY_LOSS,
     MAX_ORDERS_PER_SECOND,
     MAX_POSITIONS,
+    LOT_SIZE,
     PAPER_TRADING,
     QUANTITY,
     SL_UPDATE_MIN_INTERVAL,
@@ -25,9 +27,14 @@ from config import (
     SLIPPAGE_BUFFER,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
+    TRAILING_STOP_ACTIVATION_POINTS,
+    TRAILING_STOP_DISTANCE_POINTS,
+    NUM_LOTS,
     TRADING_END_TIME,
+    TRAILING_STOP_ENABLED,
     validate_live_mode,
 )
+from instruments import load_scrip_master, resolve_index_security_id, resolve_option_metadata
 from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
 from utils import (
     SLUpdateThrottle,
@@ -52,7 +59,13 @@ class OrderManager:
     - Daily loss limit enforcement
     """
 
-    def __init__(self, paper_trading: bool = PAPER_TRADING):
+    def __init__(
+        self,
+        paper_trading: bool = PAPER_TRADING,
+        *,
+        index_security_id: Optional[str] = None,
+        instrument_master=None,
+    ):
         """
         Initialize the order manager.
 
@@ -60,10 +73,17 @@ class OrderManager:
             paper_trading: If True, simulate orders without live execution
         """
         self.paper_trading = paper_trading
+        self.master = instrument_master
+        self.index_security_id = index_security_id or INDEX_SECURITY_ID
 
         # Initialize Dhan client
         if not paper_trading:
             validate_live_mode("LIVE")
+            if self.master is None:
+                self.master = load_scrip_master()
+            self.index_security_id = resolve_index_security_id(
+                self.master, INDEX_SYMBOL
+            )
             dhan_context = get_dhan_context()
             self.dhan = dhanhq(dhan_context)
             logger.info("[OK] Connected to Dhan API (LIVE MODE)")
@@ -111,7 +131,7 @@ class OrderManager:
 
             if expiry is None:
                 expiry_response = self.dhan.expiry_list(
-                    int(INDEX_SECURITY_ID), INDEX_EXCHANGE_SEGMENT
+                    int(self.index_security_id), INDEX_EXCHANGE_SEGMENT
                 )
                 expiry_data = (
                     expiry_response.get("data")
@@ -127,7 +147,7 @@ class OrderManager:
 
             # Fetch option chain from Dhan
             chain = self.dhan.option_chain(
-                under_security_id=INDEX_SECURITY_ID,
+                under_security_id=self.index_security_id,
                 under_exchange_segment=INDEX_EXCHANGE_SEGMENT,
                 expiry=expiry,
             )
@@ -176,7 +196,9 @@ class OrderManager:
             return 150.0  # Placeholder
 
         try:
-            quote = self.dhan.ohlc_data(securities={"NSE_FNO": [security_id]})
+            quote = self.dhan.ohlc_data(
+                securities={OPTION_EXCHANGE_SEGMENT: [security_id]}
+            )
 
             if quote and "data" in quote:
                 # Parse LTP from response
@@ -195,7 +217,7 @@ class OrderManager:
         self,
         security_id: str,
         transaction_type: str,
-        quantity: int = QUANTITY,
+        quantity: Optional[int] = None,
         price: Optional[float] = None,
         is_sl_order: bool = False,
     ) -> Optional[OrderResponse]:
@@ -212,6 +234,19 @@ class OrderManager:
         Returns:
             OrderResponse or None if failed
         """
+        if quantity is None:
+            if self.master is not None:
+                metadata = resolve_option_metadata(
+                    self.master, security_id, INDEX_SYMBOL
+                )
+                quantity = metadata["lot_size"] * NUM_LOTS
+            elif self.paper_trading:
+                quantity = QUANTITY or NUM_LOTS
+            else:
+                raise RuntimeError("Live option quantity requires instrument metadata")
+        if quantity <= 0:
+            raise ValueError("Order quantity must be positive")
+
         now = datetime.now(IST)
         if transaction_type == "BUY" and now >= trading_deadline(now, TRADING_END_TIME):
             logger.warning("Entry blocked: session cutoff reached")
@@ -264,7 +299,7 @@ class OrderManager:
                 # Place order via Dhan API
                 order = self.dhan.place_order(
                     security_id=security_id,
-                    exchange_segment=self.dhan.NSE_FNO,
+                    exchange_segment=OPTION_EXCHANGE_SEGMENT,
                     transaction_type=(
                         self.dhan.BUY if transaction_type == "BUY" else self.dhan.SELL
                     ),
@@ -345,9 +380,22 @@ class OrderManager:
             logger.error(f"Could not get token for {atm_strike} {option_type.value}")
             return None
 
+        contract = resolve_option_metadata(
+            self.master if self.master is not None else {},
+            token,
+            INDEX_SYMBOL,
+            expected_strike=atm_strike,
+            expected_option_type=("CE" if option_type == OptionType.CALL else "PE"),
+        ) if self.master is not None else {
+            "lot_size": LOT_SIZE or 1,
+            "tick_size": 0.05,
+            "expiry": None,
+        }
+        quantity = contract["lot_size"] * (NUM_LOTS if self.master is not None else 1)
+
         # Place entry order
         order = await self.place_order(
-            security_id=token, transaction_type="BUY", quantity=QUANTITY
+            security_id=token, transaction_type="BUY", quantity=quantity
         )
 
         if not order or order.status == OrderStatus.REJECTED:
@@ -358,7 +406,7 @@ class OrderManager:
         entry_price = order.average_price or order.price
 
         # For options, SL/Target are based on option premium
-        stop_loss = max(0.05, entry_price - STOP_LOSS_POINTS)
+        stop_loss = max(contract["tick_size"], entry_price - STOP_LOSS_POINTS)
         target = entry_price + TARGET_POINTS
 
         # Create position
@@ -373,6 +421,9 @@ class OrderManager:
             order_id=order.order_id,
             stop_loss=stop_loss,
             target=target,
+            lot_size=contract["lot_size"],
+            tick_size=contract["tick_size"],
+            expiry=contract["expiry"],
         )
 
         self._current_position = position
@@ -399,6 +450,7 @@ class OrderManager:
             return False
 
         position = self._current_position
+        await self.update_trailing_sl(current_ltp)
 
         # Check stop loss
         if position.should_exit_sl(current_ltp):
@@ -420,7 +472,6 @@ class OrderManager:
             return
 
         position = self._current_position
-
         # Place exit order
         order = await self.place_order(
             security_id=position.security_id,
@@ -470,22 +521,19 @@ class OrderManager:
             return
 
         position = self._current_position
+        if not TRAILING_STOP_ENABLED:
+            return
 
-        # Calculate new SL (trail by maintaining fixed distance from high)
-        new_sl = current_ltp - STOP_LOSS_POINTS
-
-        # Only update if new SL is higher than current
+        peak = max(position.trailing_peak or position.entry_price, current_ltp)
+        position.trailing_peak = peak
+        if peak - position.entry_price < TRAILING_STOP_ACTIVATION_POINTS:
+            return
+        new_sl = peak - TRAILING_STOP_DISTANCE_POINTS
         if new_sl <= position.stop_loss:
             return
 
-        # Check throttle
-        if not self._sl_update_throttle.should_update(current_ltp, new_sl):
-            return
-
-        # Update SL
         old_sl = position.stop_loss
         position.stop_loss = new_sl
-        self._sl_update_throttle.mark_updated(new_sl)
 
         logger.debug(f"📈 SL Updated: {old_sl:.2f} → {new_sl:.2f}")
 

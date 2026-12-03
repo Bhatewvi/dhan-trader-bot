@@ -1,5 +1,5 @@
 """
-Data models for NIFTY options trading.
+Data models for SENSEX options trading.
 Defines core data structures used throughout the application.
 """
 
@@ -116,6 +116,10 @@ class Position:
     order_id: str
     stop_loss: float
     target: float
+    lot_size: Optional[int] = None
+    tick_size: Optional[float] = None
+    expiry: Optional[str] = None
+    trailing_peak: Optional[float] = None
     current_price: Optional[float] = None
     pnl: float = 0.0
 

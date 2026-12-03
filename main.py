@@ -1,5 +1,5 @@
 """
-Main application for NIFTY options trading.
+Main application for SENSEX options trading.
 Orchestrates all components with async event-driven architecture.
 """
 
@@ -15,6 +15,7 @@ from candle_builder import CandleBuilder
 from config import (
     CANDLE_TIMEFRAME_SECONDS,
     INDEX_SECURITY_ID,
+    INDEX_SYMBOL,
     PAPER_END_FINALIZE_METRICS,
     PAPER_END_FLATTEN_POSITIONS,
     PAPER_END_SAVE_SUMMARY,
@@ -28,6 +29,8 @@ from config import (
     validate_live_mode,
 )
 from market_feed import MarketFeedHandler, MockMarketFeed
+from instruments import load_scrip_master, resolve_index_security_id
+from dhanhq import MarketFeed
 from models import Candle, Signal, Tick
 from order_manager import OrderManager
 from strategy import AlphaEngine
@@ -39,7 +42,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 class ScalpingBot:
     """
-    Main orchestrator for the NIFTY options bot.
+    Main orchestrator for the SENSEX options bot.
 
     Architecture:
     ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
@@ -89,12 +92,19 @@ class ScalpingBot:
             on_candle_complete=self._on_candle_complete_sync,
         )
 
-        # Market feed (mock for paper trading)
+        instrument_master = None
+        index_security_id = INDEX_SECURITY_ID
         if paper_trading:
+            index_security_id = index_security_id or "PAPER_INDEX"
             self.market_feed = MockMarketFeed(self.tick_queue)
         else:
+            instrument_master = load_scrip_master()
+            index_security_id = resolve_index_security_id(
+                instrument_master, INDEX_SYMBOL
+            )
             self.market_feed = MarketFeedHandler(self.tick_queue)
-            self.market_feed.add_index(INDEX_SECURITY_ID)
+            self.market_feed.add_index(index_security_id)
+        self.index_security_id = index_security_id
 
         # Strategy engine
         self.alpha_engine = AlphaEngine(
@@ -103,7 +113,11 @@ class ScalpingBot:
         self.alpha_engine.set_entries_enabled(not self._paper_end_active)
 
         # Order manager
-        self.order_manager = OrderManager(paper_trading=paper_trading)
+        self.order_manager = OrderManager(
+            paper_trading=paper_trading,
+            index_security_id=index_security_id,
+            instrument_master=instrument_master,
+        )
 
         # Tasks
         self._tasks: list[asyncio.Task] = []
@@ -140,16 +154,21 @@ class ScalpingBot:
                     tick = await asyncio.wait_for(self.tick_queue.get(), timeout=1.0)
 
                     try:
-                        # Process tick through candle builder
-                        await self.candle_builder.process_tick(tick)
+                        if tick.security_id == self.index_security_id:
+                            await self.candle_builder.process_tick(tick)
 
                         # If we have an open position, check exit conditions
                         if self.order_manager.has_open_position:
                             position = self.order_manager.current_position
-                            if position:
-                                # For simplicity, using tick LTP as proxy for option LTP
-                                # In production, you'd subscribe to the option's feed
+                            if position and tick.security_id == position.security_id:
                                 await self.order_manager.check_exit_conditions(tick.ltp)
+                                if (
+                                    not self.order_manager.has_open_position
+                                    and not self.paper_trading
+                                ):
+                                    await self.market_feed.unsubscribe_option(
+                                        position.security_id
+                                    )
                     finally:
                         self.tick_queue.task_done()
 
@@ -226,6 +245,8 @@ class ScalpingBot:
 
                     if position:
                         logger.info(f"Position opened: {position.symbol}")
+                        if not self.paper_trading:
+                            await self.market_feed.subscribe_option(position.security_id)
 
                     self.signal_queue.task_done()
 
@@ -306,7 +327,7 @@ class ScalpingBot:
             logger.warning("Session cutoff reached; refusing to start market workers")
             await self.shutdown()
             return
-        logger.info("🚀 BANK NIFTY SCALPING BOT STARTING")
+        logger.info("🚀 SENSEX SCALPING BOT STARTING")
         logger.info(
             f"   Mode: {'PAPER TRADING' if self.paper_trading else 'LIVE TRADING'}"
         )
@@ -409,6 +430,10 @@ class ScalpingBot:
                 "live_websocket": "NOT_OBSERVED",
                 "live_reconnect": "NOT_OBSERVED",
                 "live_queue_overflow": "NOT_OBSERVED",
+                "quote_depth_update_time": "NOT_OBSERVED",
+                "broker_fills": "NOT_OBSERVED",
+                "brokerage_taxes_slippage": "NOT_OBSERVED",
+                "net_profitability": "UNVERIFIED",
             },
             "live_orders_enabled": False,
         }
@@ -512,7 +537,7 @@ async def main():
     """Main entry point."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="NIFTY options bot")
+    parser = argparse.ArgumentParser(description="SENSEX options bot")
     parser.add_argument(
         "--paper",
         action="store_true",

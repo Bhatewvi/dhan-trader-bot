@@ -4,17 +4,17 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from dhanhq import MarketFeed
 
-from config import INDEX_SECURITY_ID
 from market_feed import MarketFeedHandler
 
 
 NOW = datetime(2026, 11, 27, 4, 0, tzinfo=timezone.utc)
+INDEX_TEST_ID = "999"
 
 
 def _handler():
     queue = asyncio.Queue()
     handler = MarketFeedHandler(queue, clock_fn=lambda: NOW)
-    handler.add_index()
+    handler.add_index(INDEX_TEST_ID)
     return handler, queue
 
 
@@ -28,7 +28,7 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
     asyncio.run(
         handler._process_message(
             {
-                "security_id": int(INDEX_SECURITY_ID),
+                "security_id": int(INDEX_TEST_ID),
                 "exchange_segment": MarketFeed.IDX,
                 "LTP": "100.25",
                 "LTT": ltt,
@@ -58,7 +58,7 @@ def test_observed_exchange_timestamp_is_preserved(ltt):
 def test_invalid_or_unsubscribed_packets_are_rejected(overrides):
     handler, queue = _handler()
     packet = {
-        "security_id": int(INDEX_SECURITY_ID),
+        "security_id": int(INDEX_TEST_ID),
         "exchange_segment": MarketFeed.IDX,
         "LTP": "100.25",
         "LTT": NOW.isoformat(),
@@ -73,10 +73,18 @@ def test_missing_ltt_is_rejected():
     asyncio.run(
         handler._process_message(
             {
-                "security_id": int(INDEX_SECURITY_ID),
+                "security_id": int(INDEX_TEST_ID),
                 "exchange_segment": MarketFeed.IDX,
                 "LTP": "100",
             }
         )
     )
     assert queue.empty()
+
+
+def test_sensex_option_subscription_uses_bse_fno():
+    handler, _ = _handler()
+    handler.add_option("12345")
+    assert handler.instruments[-1] == (
+        MarketFeed.BSE_FNO, "12345", MarketFeed.Full
+    )

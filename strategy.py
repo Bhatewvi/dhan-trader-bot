@@ -1,5 +1,5 @@
 """
-Strategy Engine (AlphaEngine) for NIFTY options trading.
+Strategy Engine (AlphaEngine) for SENSEX options trading.
 Generates trading signals based on technical indicators.
 """
 

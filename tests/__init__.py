@@ -1,3 +1,3 @@
 """
-Test suite for NIFTY options trading.
+Test suite for SENSEX options trading.
 """
