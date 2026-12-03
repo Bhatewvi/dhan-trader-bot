@@ -4,6 +4,8 @@ Handles order execution, position tracking, and risk management.
 """
 
 import asyncio
+import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, Optional
 from zoneinfo import ZoneInfo
@@ -30,7 +32,15 @@ from config import (
     TRADING_END_TIME,
     validate_live_mode,
 )
-from models import OptionType, OrderResponse, OrderStatus, Position, Signal, TradeStats
+from models import (
+    OptionType,
+    OrderResponse,
+    OrderStatus,
+    Position,
+    PositionExitState,
+    Signal,
+    TradeStats,
+)
 from instrument_master import option_contract_metadata
 from utils import (
     Throttle,
@@ -43,6 +53,32 @@ from utils import (
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+@dataclass
+class _PendingEntry:
+    security_id: str
+    option_type: OptionType
+    strike: int
+    expiry: str
+    quantity: int
+    order_id: str
+    tick_size: float
+    correlation_id: Optional[str] = None
+    reconciled_quantity: int = 0
+    reconciled_notional: float = 0.0
+    cancel_requested: bool = False
+
+
+@dataclass
+class _PendingExit:
+    position: Position
+    order_id: str
+    quantity: int
+    reason: str
+    correlation_id: Optional[str] = None
+    reconciled_quantity: int = 0
+    reconciled_notional: float = 0.0
 
 
 def _is_rate_limited(value) -> bool:
@@ -100,6 +136,9 @@ class OrderManager:
         # Position tracking
         self._positions: Dict[str, Position] = {}  # order_id -> Position
         self._current_position: Optional[Position] = None
+        self._pending_entry: Optional[_PendingEntry] = None
+        self._pending_exit: Optional[_PendingExit] = None
+        self._last_reconcile_at = 0.0
 
         # Rate limiting
         self._order_throttle = Throttle(MAX_ORDERS_PER_SECOND, 1.0)
@@ -332,10 +371,12 @@ class OrderManager:
                     security_id, transaction_type, quantity, price
                 )
 
+            correlation_id = uuid.uuid4().hex
             for attempt in range(3):
                 await self._order_throttle.acquire()
                 try:
-                    order = self.dhan.place_order(
+                    order = await asyncio.to_thread(
+                        self.dhan.place_order,
                         security_id=security_id,
                         exchange_segment=self.dhan.NSE_FNO,
                         transaction_type=(
@@ -348,29 +389,71 @@ class OrderManager:
                         price=price,
                         product_type=self.dhan.INTRA,
                         validity=self.dhan.DAY,
+                        tag=correlation_id,
                     )
                 except Exception as error:
                     if not _is_rate_limited(error):
-                        logger.error(f"Order execution failed: {error}")
-                        return None
+                        logger.error(
+                            "Order submission outcome is uncertain "
+                            f"({type(error).__name__}); reconciling by correlation ID"
+                        )
+                        return OrderResponse(
+                            order_id="",
+                            status=OrderStatus.PENDING,
+                            security_id=security_id,
+                            quantity=quantity,
+                            price=price,
+                            correlation_id=correlation_id,
+                        )
                     if attempt == 2:
                         logger.error("Order rate limit persisted after retries")
                         return None
                 else:
                     if not _is_rate_limited(order):
-                        if order and "orderId" in order:
+                        order_id = (
+                            str(order.get("orderId", "")).strip()
+                            if isinstance(order, dict)
+                            else ""
+                        )
+                        if order_id:
                             self._daily_stats.orders_placed += 1
-                            logger.info(f"✅ Order placed: {order['orderId']}")
+                            logger.info(f"✅ Order accepted: {order_id}")
                             return OrderResponse(
-                                order_id=order["orderId"],
-                                status=OrderStatus.OPEN,
+                                order_id=order_id,
+                                status=OrderStatus.PENDING,
                                 security_id=security_id,
                                 quantity=quantity,
                                 price=price,
                                 filled_quantity=0,
+                                correlation_id=correlation_id,
                             )
-                        logger.error("Order failed; response has no orderId")
-                        return None
+                        status = (
+                            str(order.get("status", "")).lower()
+                            if isinstance(order, dict)
+                            else ""
+                        )
+                        if status in {"failure", "failed", "error"}:
+                            logger.error("Order was rejected; no position state changed")
+                            return OrderResponse(
+                                order_id="",
+                                status=OrderStatus.REJECTED,
+                                security_id=security_id,
+                                quantity=quantity,
+                                price=price,
+                                message="Broker rejected the order",
+                                correlation_id=correlation_id,
+                            )
+                        logger.error(
+                            "Order response has no order ID; reconciling by correlation ID"
+                        )
+                        return OrderResponse(
+                            order_id="",
+                            status=OrderStatus.PENDING,
+                            security_id=security_id,
+                            quantity=quantity,
+                            price=price,
+                            correlation_id=correlation_id,
+                        )
                     if attempt == 2:
                         logger.error("Order rate limit persisted after retries")
                         return None
@@ -418,7 +501,7 @@ class OrderManager:
         Returns:
             Position if order filled, None otherwise
         """
-        if self._current_position is not None:
+        if self._current_position is not None or self._pending_entry is not None:
             logger.warning("Position already open. Ignoring signal.")
             return None
 
@@ -457,31 +540,69 @@ class OrderManager:
             logger.error("Entry order failed")
             return None
 
-        # Calculate SL and Target
-        entry_price = order.average_price or order.price
+        if not self.paper_trading:
+            if not order.order_id and not order.correlation_id:
+                logger.error("Entry order cannot be reconciled; blocking new entries")
+                return None
+            self._pending_entry = _PendingEntry(
+                security_id=token,
+                option_type=option_type,
+                strike=atm_strike,
+                expiry=expiry,
+                quantity=quantity,
+                order_id=str(order.order_id or ""),
+                tick_size=metadata["tick_size"],
+                correlation_id=order.correlation_id,
+            )
+            logger.info("Entry order awaiting broker-confirmed fill")
+            return None
 
-        # For options, SL/Target are based on option premium
-        stop_loss = max(0.05, entry_price - STOP_LOSS_POINTS)
-        target = entry_price + TARGET_POINTS
+        if (
+            order.status != OrderStatus.FILLED
+            or order.filled_quantity != quantity
+            or order.average_price <= 0
+        ):
+            logger.error("Paper entry fill was not fully confirmed")
+            return None
 
-        # Create position
-        position = Position(
+        return self._create_position(
             security_id=token,
-            symbol=f"{INDEX_SYMBOL} {atm_strike} {option_type.value}",
             option_type=option_type,
             strike=atm_strike,
-            quantity=quantity,
-            entry_price=entry_price,
-            entry_time=datetime.now(),
+            quantity=order.filled_quantity,
+            entry_price=order.average_price,
             order_id=order.order_id,
-            stop_loss=stop_loss,
-            target=target,
-            high_water_mark=entry_price,
             tick_size=metadata["tick_size"] if metadata else None,
         )
 
+    def _create_position(
+        self,
+        security_id: str,
+        option_type: OptionType,
+        strike: int,
+        quantity: int,
+        entry_price: float,
+        order_id: str,
+        tick_size: Optional[float] = None,
+    ) -> Position:
+        stop_loss = max(0.05, entry_price - STOP_LOSS_POINTS)
+        target = entry_price + TARGET_POINTS
+        position = Position(
+            security_id=security_id,
+            symbol=f"{INDEX_SYMBOL} {strike} {option_type.value}",
+            option_type=option_type,
+            strike=strike,
+            quantity=quantity,
+            entry_price=entry_price,
+            entry_time=datetime.now(),
+            order_id=str(order_id),
+            stop_loss=stop_loss,
+            target=target,
+            high_water_mark=entry_price,
+            tick_size=tick_size,
+        )
         self._current_position = position
-        self._positions[order.order_id] = position
+        self._positions[position.order_id] = position
 
         logger.info(
             f"🎯 Position opened: {position.symbol} @ {entry_price:.2f} | "
@@ -500,10 +621,12 @@ class OrderManager:
         Returns:
             True if position was exited
         """
-        if self._current_position is None:
+        if self._current_position is None or self._pending_entry is not None:
             return False
 
         position = self._current_position
+        if position.exit_state == PositionExitState.PENDING_EXIT:
+            return False
         await self.update_trailing_sl(current_ltp)
 
         # Check stop loss
@@ -529,6 +652,8 @@ class OrderManager:
             return
 
         position = self._current_position
+        if position.exit_state == PositionExitState.PENDING_EXIT:
+            return
 
         # Place exit order
         order = await self.place_order(
@@ -538,35 +663,329 @@ class OrderManager:
             price=exit_price - SLIPPAGE_BUFFER,  # Marketable limit for exit
         )
 
-        if (order is None or order.status != OrderStatus.FILLED
-                or order.filled_quantity != position.quantity):
-            logger.error("Exit fill not confirmed; retaining the open position")
+        if order is None or order.status == OrderStatus.REJECTED:
+            logger.error("Exit order was not accepted; retaining the open position")
             return
 
-        if order:
-            # Calculate P&L
-            pnl = (exit_price - position.entry_price) * position.quantity
-
-            # Update stats
-            self._daily_stats.total_trades += 1
-            self._daily_stats.total_pnl += pnl
-
-            if pnl > 0:
-                self._daily_stats.winning_trades += 1
-            else:
-                self._daily_stats.losing_trades += 1
-
-            logger.info(
-                f"📊 Position closed ({reason}): "
-                f"Entry: {position.entry_price:.2f} | "
-                f"Exit: {exit_price:.2f} | "
-                f"P&L: {pnl:+.2f}"
+        if self.paper_trading:
+            if (
+                order.status != OrderStatus.FILLED
+                or order.filled_quantity != position.quantity
+                or order.average_price <= 0
+            ):
+                logger.error("Paper exit fill was not fully confirmed; retaining position")
+                return
+            self._apply_exit_fill(
+                position, order.filled_quantity, order.average_price
             )
+            return
 
-        # Clear position
-        if position.order_id in self._positions:
-            del self._positions[position.order_id]
-        self._current_position = None
+        if not order.order_id and not order.correlation_id:
+            logger.error("Exit order cannot be reconciled; retaining the open position")
+            return
+
+        position.exit_state = PositionExitState.PENDING_EXIT
+        position.exit_order_id = str(order.order_id or "")
+        self._pending_exit = _PendingExit(
+            position=position,
+            order_id=str(order.order_id or ""),
+            quantity=position.quantity,
+            reason=reason,
+            correlation_id=order.correlation_id,
+        )
+        logger.info("Exit order awaiting broker-confirmed fill")
+
+    def _apply_exit_fill(
+        self, position: Position, filled_quantity: int, average_price: float
+    ) -> None:
+        if (
+            filled_quantity <= 0
+            or filled_quantity > position.quantity
+            or average_price <= 0
+        ):
+            logger.error("Invalid confirmed exit fill; retaining the open position")
+            return
+
+        position.realized_pnl += (
+            average_price - position.entry_price
+        ) * filled_quantity
+        position.quantity -= filled_quantity
+        if position.quantity:
+            return
+
+        pnl = position.realized_pnl
+        self._daily_stats.total_trades += 1
+        self._daily_stats.total_pnl += pnl
+        if pnl > 0:
+            self._daily_stats.winning_trades += 1
+        else:
+            self._daily_stats.losing_trades += 1
+        logger.info(
+            f"Position closed: Entry: {position.entry_price:.2f} | "
+            f"Confirmed P&L: {pnl:+.2f}"
+        )
+        self._positions.pop(position.order_id, None)
+        if self._current_position is position:
+            self._current_position = None
+
+    @staticmethod
+    def _response_data(response):
+        data = response.get("data") if isinstance(response, dict) else response
+        if isinstance(data, dict) and "data" in data:
+            data = data["data"]
+        if isinstance(data, list):
+            return data[0] if len(data) == 1 else None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _trade_quantity(response):
+        data = response.get("data") if isinstance(response, dict) else response
+        if isinstance(data, dict):
+            data = data.get("trades", data.get("data"))
+        if isinstance(data, dict):
+            rows = [data]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            return None
+
+        total = 0
+        for trade in rows:
+            if not isinstance(trade, dict):
+                return None
+            raw_quantity = next(
+                (
+                    trade[key]
+                    for key in ("tradedQuantity", "tradeQuantity", "quantity")
+                    if key in trade
+                ),
+                None,
+            )
+            try:
+                quantity = int(raw_quantity)
+            except (TypeError, ValueError):
+                return None
+            if quantity <= 0:
+                return None
+            total += quantity
+        return total
+
+    async def _order_snapshot(
+        self,
+        order_id: str,
+        expected_quantity: int,
+        correlation_id: Optional[str] = None,
+    ):
+        await self._order_throttle.acquire()
+        if order_id:
+            order_response = await asyncio.to_thread(
+                self.dhan.get_order_by_id, order_id
+            )
+        elif correlation_id:
+            order_response = await asyncio.to_thread(
+                self.dhan.get_order_by_correlationID, correlation_id
+            )
+        else:
+            return None
+        order = self._response_data(order_response)
+        if not order:
+            return None
+        actual_order_id = str(order.get("orderId", order_id) or "").strip()
+        if not actual_order_id:
+            return None
+
+        await self._order_throttle.acquire()
+        trade_response = await asyncio.to_thread(
+            self.dhan.get_trade_book, actual_order_id
+        )
+
+        status = str(order.get("orderStatus", "")).upper()
+        status_map = {
+            "PENDING": OrderStatus.PENDING,
+            "TRANSIT": OrderStatus.PENDING,
+            "TRADED": OrderStatus.FILLED,
+            "PART_TRADED": OrderStatus.PARTIALLY_FILLED,
+            "REJECTED": OrderStatus.REJECTED,
+            "CANCELLED": OrderStatus.CANCELLED,
+            "EXPIRED": OrderStatus.EXPIRED,
+        }
+        order_status = status_map.get(status)
+        try:
+            filled = int(order["filledQty"])
+            remaining = int(order["remainingQuantity"])
+            total = int(order.get("quantity", expected_quantity))
+            average_price = float(order.get("averageTradedPrice", 0) or 0)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (
+            order_status is None
+            or total != expected_quantity
+            or filled < 0
+            or remaining < 0
+            or filled + remaining != total
+            or (filled > 0 and average_price <= 0)
+            or (order_status == OrderStatus.FILLED and remaining != 0)
+        ):
+            return None
+
+        traded_quantity = self._trade_quantity(trade_response)
+        if traded_quantity is None or traded_quantity != filled:
+            return None
+        return order_status, filled, remaining, average_price, actual_order_id
+
+    async def reconcile_pending_orders(self, force: bool = False) -> None:
+        """Reconcile pending broker orders from order and trade records."""
+        if self.paper_trading or (
+            self._pending_entry is None and self._pending_exit is None
+        ):
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if not force and now - self._last_reconcile_at < 1.0:
+            return
+        self._last_reconcile_at = now
+
+        if self._pending_entry is not None:
+            await self._reconcile_entry()
+        if self._pending_exit is not None:
+            await self._reconcile_exit()
+
+    async def _reconcile_entry(self) -> None:
+        pending = self._pending_entry
+        if pending is None:
+            return
+        try:
+            snapshot = await self._order_snapshot(
+                pending.order_id, pending.quantity, pending.correlation_id
+            )
+        except Exception as error:
+            logger.error(
+                "Entry reconciliation failed; retaining pending state "
+                f"({type(error).__name__})"
+            )
+            return
+        if snapshot is None:
+            logger.error("Entry status/fill records are incomplete; retaining pending state")
+            return
+
+        status, filled, remaining, average_price, pending.order_id = snapshot
+        if filled < pending.reconciled_quantity:
+            logger.error("Entry fill quantity regressed; retaining pending state")
+            return
+        delta_quantity = filled - pending.reconciled_quantity
+        cumulative_notional = filled * average_price
+        delta_notional = cumulative_notional - pending.reconciled_notional
+        if delta_quantity and delta_notional <= 0:
+            logger.error("Entry fill price is invalid; retaining pending state")
+            return
+        if delta_quantity:
+            fill_price = delta_notional / delta_quantity
+            position = self._current_position
+            if position is None:
+                position = self._create_position(
+                    pending.security_id,
+                    pending.option_type,
+                    pending.strike,
+                    delta_quantity,
+                    fill_price,
+                    pending.order_id,
+                    pending.tick_size,
+                )
+            else:
+                old_quantity = position.quantity
+                position.quantity += delta_quantity
+                position.entry_price = (
+                    position.entry_price * old_quantity + delta_notional
+                ) / position.quantity
+                position.stop_loss = max(
+                    0.05, position.entry_price - STOP_LOSS_POINTS
+                )
+                position.target = position.entry_price + TARGET_POINTS
+            pending.reconciled_quantity = filled
+            pending.reconciled_notional = cumulative_notional
+
+        if filled > 0 and remaining > 0 and not pending.cancel_requested:
+            try:
+                await self._order_throttle.acquire()
+                cancel_response = await asyncio.to_thread(
+                    self.dhan.cancel_order, pending.order_id
+                )
+            except Exception as error:
+                logger.error(
+                    "Could not request cancellation of the unfilled entry remainder "
+                    f"({type(error).__name__})"
+                )
+            else:
+                response_status = (
+                    str(cancel_response.get("status", "")).lower()
+                    if isinstance(cancel_response, dict)
+                    else ""
+                )
+                pending.cancel_requested = bool(cancel_response) and response_status not in {
+                    "failure",
+                    "failed",
+                    "error",
+                }
+
+        terminal = status in {
+            OrderStatus.FILLED,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELLED,
+            OrderStatus.EXPIRED,
+        } or (remaining == 0 and filled == pending.quantity)
+        if terminal:
+            self._pending_entry = None
+
+    async def _reconcile_exit(self) -> None:
+        pending = self._pending_exit
+        if pending is None:
+            return
+        try:
+            snapshot = await self._order_snapshot(
+                pending.order_id, pending.quantity, pending.correlation_id
+            )
+        except Exception as error:
+            logger.error(
+                "Exit reconciliation failed; retaining position "
+                f"({type(error).__name__})"
+            )
+            return
+        if snapshot is None:
+            logger.error("Exit status/fill records are incomplete; retaining position")
+            return
+
+        status, filled, remaining, average_price, pending.order_id = snapshot
+        if filled < pending.reconciled_quantity:
+            logger.error("Exit fill quantity regressed; retaining position")
+            return
+        delta_quantity = filled - pending.reconciled_quantity
+        cumulative_notional = filled * average_price
+        delta_notional = cumulative_notional - pending.reconciled_notional
+        if delta_quantity and delta_notional <= 0:
+            logger.error("Exit fill price is invalid; retaining position")
+            return
+        if delta_quantity:
+            if delta_quantity > pending.position.quantity:
+                logger.error("Exit fill exceeds open quantity; retaining position")
+                return
+            self._apply_exit_fill(
+                pending.position, delta_quantity, delta_notional / delta_quantity
+            )
+            pending.reconciled_quantity = filled
+            pending.reconciled_notional = cumulative_notional
+
+        terminal = status in {
+            OrderStatus.FILLED,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELLED,
+            OrderStatus.EXPIRED,
+        } or (remaining == 0 and filled == pending.quantity)
+        if self._current_position is None:
+            self._pending_exit = None
+        elif terminal:
+            pending.position.exit_state = PositionExitState.OPEN
+            pending.position.exit_order_id = None
+            self._pending_exit = None
 
     async def update_trailing_sl(self, current_ltp: float) -> None:
         """
@@ -602,7 +1021,13 @@ class OrderManager:
     @property
     def has_open_position(self) -> bool:
         """Check if there's an open position."""
-        return self._current_position is not None
+        return self._current_position is not None or self._pending_entry is not None
+
+    @property
+    def pending_entry_security_id(self) -> Optional[str]:
+        if self._pending_entry is None:
+            return None
+        return self._pending_entry.security_id
 
     @property
     def current_position(self) -> Optional[Position]:
