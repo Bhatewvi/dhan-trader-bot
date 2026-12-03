@@ -95,6 +95,19 @@ def test_env_example_is_paper_only_and_contains_no_credentials():
     assert values["TARGET_POINTS"] == "40.0"
     assert values["TRAILING_ACTIVATION_POINTS"] == "25.0"
     assert values["TRAILING_STEP_POINTS"] == "5.0"
+    assert values["PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS"] == "0.0"
+    assert values["PAPER_LIVE_STOP_COOLDOWN_SECONDS"] == "0"
+    assert values["PAPER_LIVE_MAX_CONSECUTIVE_LOSSES"] == "0"
+
+
+def test_exit_future_tolerance_is_bounded(monkeypatch):
+    monkeypatch.setenv("PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS", "2.1")
+    try:
+        with pytest.raises(ValueError, match="must be <= 2"):
+            importlib.reload(config)
+    finally:
+        monkeypatch.delenv("PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS")
+        importlib.reload(config)
 
 
 def test_live_bot_is_not_constructed_without_guards(monkeypatch):

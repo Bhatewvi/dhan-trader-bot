@@ -190,6 +190,63 @@ def test_spread_filter_applies_to_entries_not_protective_exits(monkeypatch):
     assert executable_quote(payload, "123", 60, NOW, "buy")[1] == 101
 
 
+def test_future_ltt_tolerance_applies_only_to_protective_exits(monkeypatch):
+    monkeypatch.setattr(
+        paper_live, "PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS", 1.0
+    )
+    slightly_future = quote(NOW + timedelta(seconds=1))
+    local_now = NOW + timedelta(seconds=0.75)
+    with pytest.raises(paper_live.QuoteRejection) as entry_error:
+        executable_quote(slightly_future, "123", 60, local_now, "buy")
+    assert entry_error.value.reason == "LTT_FUTURE"
+
+    details = {}
+    bid, _, _ = executable_quote(
+        slightly_future,
+        "123",
+        60,
+        local_now,
+        "sell",
+        details,
+        protective_exit=True,
+    )
+    assert bid == 100
+    assert details["future_delta_seconds"] == pytest.approx(0.25)
+    assert details["exit_future_tolerance_seconds"] == 1.0
+
+    beyond_tolerance = quote(NOW + timedelta(seconds=2))
+    with pytest.raises(paper_live.QuoteRejection, match="future-dated") as future_error:
+        executable_quote(
+            beyond_tolerance,
+            "123",
+            60,
+            NOW + timedelta(seconds=0.24),
+            "sell",
+            protective_exit=True,
+        )
+    assert future_error.value.reason == "LTT_FUTURE"
+
+    stale = quote(NOW - timedelta(seconds=31))
+    with pytest.raises(paper_live.QuoteRejection) as stale_error:
+        executable_quote(
+            stale, "123", 60, NOW, "sell", protective_exit=True
+        )
+    assert stale_error.value.reason == "LTT_STALE"
+
+
+def test_stop_exit_records_observed_overshoot_and_gross_loss(step_trail_bot):
+    bot = step_trail_bot
+    set_exit_bid(bot, -22.85)
+
+    bot.maybe_exit()
+
+    trade = bot.report["closed_trades"][0]
+    assert trade["exit_reason"] == "STOP_LOSS"
+    assert trade["exit_price"] == pytest.approx(trade["initial_stop_loss"] - 2.85)
+    assert trade["gross_pnl"] == pytest.approx(-1371)
+    assert (trade["initial_stop_loss"] - trade["exit_price"]) * trade["quantity"] == pytest.approx(171)
+
+
 @pytest.mark.parametrize(("kind", "reason", "age"), [
     ("stale", "LTT_STALE", 31),
     ("future", "LTT_FUTURE", -1),
@@ -843,6 +900,27 @@ def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):
     with pytest.raises(paper_live.DhanRateLimitError):
         bot.request_data("data", limited)
     assert limited.call_count == 3
+
+
+def test_protective_quote_rate_limit_defers_without_sleeping_or_repeated_warnings(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    limited = Mock(side_effect=paper_live.DhanRateLimitError("RL001"))
+
+    with pytest.raises(paper_live.QuoteRetryDeferred):
+        bot.request_data("quote", limited, protective_exit=True)
+    with pytest.raises(paper_live.QuoteRetryDeferred):
+        bot.request_data("quote", limited, protective_exit=True)
+
+    assert limited.call_count == 1
+    paper_live.time.sleep.assert_not_called()
+    assert bot.next_exit_poll_delay() <= 1.0
+    assert sum(
+        "PAPER_EXIT_QUOTE_DEFERRED" in record.message
+        for record in caplog.records
+    ) == 1
 
 
 def test_future_selection_uses_nearest_unexpired_banknifty_contract():

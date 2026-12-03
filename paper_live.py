@@ -32,6 +32,7 @@ from config import (
     PAPER_LIVE_ATR_TARGET_MULTIPLIER,
     PAPER_LIVE_ENTRY_END_TIME,
     PAPER_LIVE_ENTRY_START_TIME,
+    PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
@@ -323,6 +324,10 @@ class DhanRateLimitError(DhanTransientDataError):
     pass
 
 
+class QuoteRetryDeferred(RuntimeError):
+    pass
+
+
 class PaperMarketDataHTTP(DhanHTTP):
     def _parse_response(self, response):
         # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
@@ -430,7 +435,9 @@ class QuoteRejection(ValueError):
         self.context = context
 
 
-def quote_rejection_context(item, security_id, side, now, trade_time=None):
+def quote_rejection_context(
+    item, security_id, side, now, trade_time=None, future_tolerance_seconds=0.0
+):
     def displayed_price(book_side):
         depth = item.get("depth")
         if not isinstance(depth, dict) or book_side not in depth:
@@ -472,6 +479,7 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
         "future_delta_seconds": future_delta,
         "min_ltt_age_seconds": 0,
         "max_ltt_age_seconds": MAX_QUOTE_AGE_SECONDS,
+        "exit_future_tolerance_seconds": future_tolerance_seconds,
         "bid": bid,
         "ask": ask,
         "spread_points": spread_points,
@@ -480,7 +488,10 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
     }
 
 
-def executable_quote(payload, security_id, quantity, now, side=None, details=None):
+def executable_quote(
+    payload, security_id, quantity, now, side=None, details=None,
+    *, protective_exit=False,
+):
     if quantity <= 0:
         raise ValueError("Invalid option quantity")
     if side not in (None, "buy", "sell"):
@@ -499,14 +510,32 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
         reason = "LTT_INVALID" if item.get("last_trade_time") else "LTT_MISSING"
         raise QuoteRejection(
             reason, "Option last-trade timestamp is missing or invalid",
-            quote_rejection_context(item, security_id, side, now),
+            quote_rejection_context(
+                item,
+                security_id,
+                side,
+                now,
+                future_tolerance_seconds=(
+                    PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS
+                    if protective_exit else 0.0
+                ),
+            ),
         ) from None
     age = (now - trade_time).total_seconds()
-    if not 0 <= age <= MAX_QUOTE_AGE_SECONDS:
+    future_delta = max(0.0, -age)
+    future_tolerance = (
+        PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS if protective_exit else 0.0
+    )
+    if (
+        (age < 0 and (not protective_exit or future_delta > future_tolerance))
+        or age > MAX_QUOTE_AGE_SECONDS
+    ):
         raise QuoteRejection(
             "LTT_FUTURE" if age < 0 else "LTT_STALE",
             "Option last-trade timestamp is stale or future-dated",
-            quote_rejection_context(item, security_id, side, now, trade_time),
+            quote_rejection_context(
+                item, security_id, side, now, trade_time, future_tolerance
+            ),
         )
     try:
         buys = item["depth"]["buy"]
@@ -557,6 +586,10 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
             "best_ask": best_ask, "spread_bps": spread_bps,
+            "last_trade_time": trade_time.isoformat(),
+            "ltt_age_seconds": round(age, 6),
+            "future_delta_seconds": round(future_delta, 6),
+            "exit_future_tolerance_seconds": future_tolerance,
         })
     return bid, ask, trade_time
 
@@ -622,6 +655,10 @@ class PaperLive:
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
+        self._quote_retry_after = 0.0
+        self._quote_backoff_seconds = 2.0
+        self._quote_deferred_log_at = float("-inf")
+        self._quote_deferred_suppressed = 0
         self._expiries = None
         self.master = master
         self.future = future
@@ -710,10 +747,42 @@ class PaperLive:
         self.report["updated_at"] = datetime.now(IST).isoformat()
         save_report(self.report_path, self.report)
 
-    def request_data(self, kind, method, *args, **kwargs):
+    def _defer_exit_quote(self, rate_limited):
+        now = time.monotonic()
+        delay = self._quote_backoff_seconds if rate_limited else 1.0
+        if rate_limited:
+            self._quote_backoff_seconds = min(8.0, delay * 2)
+        self._quote_retry_after = max(self._quote_retry_after, now + delay)
+        if now - self._quote_deferred_log_at < QUOTE_REJECTION_LOG_INTERVAL_SECONDS:
+            self._quote_deferred_suppressed += 1
+            return
+        logger.warning(
+            "PAPER_EXIT_QUOTE_DEFERRED reason=%s retry_after_seconds=%.1f "
+            "suppressed_repeats=%d",
+            "RATE_LIMIT" if rate_limited else "TRANSIENT_ERROR",
+            delay,
+            self._quote_deferred_suppressed,
+        )
+        self._quote_deferred_log_at = now
+        self._quote_deferred_suppressed = 0
+
+    def next_exit_poll_delay(self):
+        now = time.monotonic()
+        next_allowed = self._request_times.get("quote", now - 1.1) + 1.1
+        due = max(next_allowed, self._quote_retry_after)
+        return max(0.05, min(1.0, due - now))
+
+    def request_data(self, kind, method, *args, protective_exit=False, **kwargs):
         intervals = {"data": 0.25, "chain": 3.1, "quote": 1.1}
         kinds = ("data", "chain") if kind == "chain" else (kind,)
-        for attempt in range(3):
+        if protective_exit:
+            if kind != "quote":
+                raise ValueError("Protective exit requests must use quote data")
+            if time.monotonic() < self._quote_retry_after:
+                raise QuoteRetryDeferred("Protective quote retry is in backoff")
+
+        attempts = 1 if protective_exit else 3
+        for attempt in range(attempts):
             now = time.monotonic()
             wait = max(
                 (self._request_times.get(key, float("-inf")) + intervals[key] - now)
@@ -725,9 +794,29 @@ class PaperLive:
             for key in kinds:
                 self._request_times[key] = now
             try:
-                return response_data(method(*args, **kwargs))
+                result = response_data(method(*args, **kwargs))
+                if protective_exit:
+                    self._quote_retry_after = 0.0
+                    self._quote_backoff_seconds = 2.0
+                return result
+            except DhanRateLimitError as error:
+                if protective_exit:
+                    self._defer_exit_quote(rate_limited=True)
+                    raise QuoteRetryDeferred(
+                        "Protective quote deferred after Dhan rate limit"
+                    ) from error
+                if attempt == attempts - 1:
+                    raise type(error)(f"{kind} request: {error}") from error
+                delay = 2 ** (attempt + 1)
+                print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
+                time.sleep(delay)
             except DhanTransientDataError as error:
-                if attempt == 2:
+                if protective_exit:
+                    self._defer_exit_quote(rate_limited=False)
+                    raise QuoteRetryDeferred(
+                        "Protective quote deferred after transient data error"
+                    ) from error
+                if attempt == attempts - 1:
                     raise type(error)(f"{kind} request: {error}") from error
                 delay = 2 ** (attempt + 1)
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
@@ -757,10 +846,26 @@ class PaperLive:
         )
         self._quote_rejection_logs[key] = (now, 0)
 
-    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None):
-        data = self.request_data("quote", self.client.quote_data, {"NSE_FNO": [int(security_id)]})
+    def quote(
+        self, security_id, quantity, side, details=None, *,
+        option_side=None, strike=None, protective_exit=False,
+    ):
+        data = self.request_data(
+            "quote",
+            self.client.quote_data,
+            {"NSE_FNO": [int(security_id)]},
+            protective_exit=protective_exit,
+        )
         try:
-            return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+            return executable_quote(
+                data,
+                security_id,
+                quantity,
+                datetime.now(IST),
+                side,
+                details,
+                protective_exit=protective_exit,
+            )
         except QuoteRejection as error:
             self.log_quote_rejection(error, option_side, strike)
             raise
@@ -999,6 +1104,7 @@ class PaperLive:
         bid, _, trade_time = self.quote(
             position["security_id"], position["quantity"], "sell", quote_details,
             option_side=position.get("side"), strike=position.get("strike"),
+            protective_exit=True,
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
@@ -1144,9 +1250,17 @@ def main():
                         bot.candles(datetime.now(IST))
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
                     # quote() already logs these rejections with repeat suppression.
-                    if not isinstance(error, QuoteRejection):
+                    if not isinstance(error, (QuoteRejection, QuoteRetryDeferred)):
                         print(f"Market data unavailable: {type(error).__name__}: {error}", flush=True)
-                time.sleep(min(5, max(0, (deadline - datetime.now(IST)).total_seconds())))
+                wait = (
+                    bot.next_exit_poll_delay()
+                    if bot.position
+                    else 5.0
+                )
+                remaining = max(
+                    0, (deadline - datetime.now(IST)).total_seconds()
+                )
+                time.sleep(min(wait, remaining))
         except Exception:
             failed = True
             raise

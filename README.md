@@ -201,6 +201,8 @@ the existing strategy and do not affect protective exits:
 PAPER_LIVE_STOP_COOLDOWN_SECONDS=0
 PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=0
 PAPER_LIVE_MAX_SPREAD_BPS=0
+PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION=false
+PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS=0.0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
 ```
@@ -216,6 +218,13 @@ apply to entries and exits; last-trade age does not establish book freshness.
 New trades record the observed best bid, best ask, spread and local quote
 observation time and entry-filter settings; these are not exchange depth-update
 timestamps.
+Entry quotes continue to reject any future-dated last-trade time. Protective
+exit quotes can optionally tolerate a small clock skew with
+`PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS`; it defaults to `0.0` and is capped
+at `2.0` seconds. Future-dated values beyond the configured tolerance and stale
+quotes remain rejected. During exit-quote rate limits, retries are deferred
+with bounded backoff instead of sleeping through multiple retries; polling
+continues at no more than one quote request per second.
 
 ### PAPER LIVE DATA step trail
 
