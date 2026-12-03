@@ -329,6 +329,8 @@ def test_failed_square_off_retains_the_position():
         manager = order_manager.OrderManager(paper_trading=True)
         position = SimpleNamespace(
             security_id="fixture", quantity=1, entry_price=100, order_id="entry",
+            exit_state=order_manager.PositionExitState.OPEN, exit_order_id=None,
+            realized_pnl=0.0,
         )
         manager._current_position = position
         manager._positions["entry"] = position

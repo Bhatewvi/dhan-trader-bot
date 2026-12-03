@@ -176,6 +176,7 @@ def test_order_manager_keeps_40_point_target_after_trail_activation(monkeypatch)
         target=140,
     )
     manager._current_position = position
+    manager._pending_entry = None
     manager._exit_position = AsyncMock()
 
     asyncio.run(manager.check_exit_conditions(140))

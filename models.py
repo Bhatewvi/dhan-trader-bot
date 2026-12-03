@@ -30,6 +30,11 @@ class OrderStatus(Enum):
     EXPIRED = "expired"
 
 
+class PositionExitState(Enum):
+    OPEN = "OPEN"
+    PENDING_EXIT = "PENDING_EXIT"
+
+
 class OptionType(Enum):
     """Option contract types."""
 
@@ -121,6 +126,9 @@ class Position:
     high_water_mark: Optional[float] = None
     tick_size: Optional[float] = None
     trailing_active: bool = False
+    exit_state: PositionExitState = PositionExitState.OPEN
+    exit_order_id: Optional[str] = None
+    realized_pnl: float = 0.0
 
     def update_pnl(self, current_price: float) -> float:
         """Update and return current P&L."""
@@ -166,6 +174,7 @@ class OrderResponse:
     filled_quantity: int = 0
     average_price: float = 0.0
     message: Optional[str] = None
+    correlation_id: Optional[str] = None
     timestamp: datetime = field(default_factory=datetime.now)
 
 

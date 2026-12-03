@@ -82,6 +82,7 @@ class ScalpingBot:
         self.index_security_id = (
             INDEX_SECURITY_ID if INDEX_SECURITY_ID else "PAPER_BANKNIFTY"
         )
+        self._option_subscription_id: str | None = None
 
         # Initialize queues for async communication
         self.tick_queue: asyncio.Queue[Tick] = asyncio.Queue(maxsize=1000)
@@ -216,6 +217,23 @@ class ScalpingBot:
         try:
             while self._running:
                 try:
+                    await self.order_manager.reconcile_pending_orders()
+                    position = self.order_manager.current_position
+                    active_option_id = (
+                        str(position.security_id)
+                        if position is not None
+                        else self.order_manager.pending_entry_security_id
+                    )
+                    if not self.paper_trading:
+                        if active_option_id:
+                            await self.market_feed.subscribe_option(active_option_id)
+                            self._option_subscription_id = active_option_id
+                        elif self._option_subscription_id:
+                            await self.market_feed.unsubscribe_option(
+                                self._option_subscription_id
+                            )
+                            self._option_subscription_id = None
+
                     signal_data = await asyncio.wait_for(
                         self.signal_queue.get(), timeout=1.0
                     )
@@ -243,6 +261,11 @@ class ScalpingBot:
                             except Exception:
                                 self.request_shutdown()
                                 raise
+                    elif not self.paper_trading:
+                        pending_option_id = self.order_manager.pending_entry_security_id
+                        if pending_option_id:
+                            await self.market_feed.subscribe_option(pending_option_id)
+                            self._option_subscription_id = pending_option_id
 
                     self.signal_queue.task_done()
 
