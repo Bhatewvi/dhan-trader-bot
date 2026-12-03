@@ -1,7 +1,6 @@
-"""Paper-only NIFTY options simulation using Dhan market data."""
+"""Paper-only BANKNIFTY options simulation using Dhan market data."""
 
 import argparse
-import io
 import json
 import math
 import os
@@ -48,11 +47,20 @@ from config import (
     get_dhan_context,
 )
 from indicators import get_latest_indicators
-from utils import logger, select_active_expiry, trading_deadline
+from instrument_master import (
+    load_instrument_master,
+    option_contract_metadata,
+    resolve_index_security_id,
+)
+from utils import (
+    logger,
+    select_active_expiry,
+    select_banknifty_monthly_expiry,
+    trading_deadline,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
-INDEX_ID = int(INDEX_SECURITY_ID)
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
@@ -278,16 +286,17 @@ def session_window(now):
 
 
 def load_master():
-    response = requests.get(MASTER_URL, timeout=30, allow_redirects=False)
-    response.raise_for_status()
-    if response.is_redirect:
-        raise RuntimeError("Instrument master redirected; refusing unexpected endpoint")
-    return pd.read_csv(io.BytesIO(response.content), dtype=str, low_memory=False)
+    return load_instrument_master()
+
+
+def select_index(master):
+    return resolve_index_security_id(master, INDEX_SYMBOL)
 
 
 def select_future(master, today):
     rows = master[
         (master["SEM_EXM_EXCH_ID"] == "NSE")
+        & (master["SEM_SEGMENT"].isin(["D", "NSE_FNO"]))
         & (master["SEM_INSTRUMENT_NAME"] == "FUTIDX")
         & master["SEM_TRADING_SYMBOL"].str.startswith(
             f"{INDEX_SYMBOL}-", na=False
@@ -296,25 +305,14 @@ def select_future(master, today):
     rows["expiry"] = pd.to_datetime(rows["SEM_EXPIRY_DATE"], errors="coerce")
     rows = rows[rows["expiry"].dt.date >= today].sort_values("expiry")
     if rows.empty:
-        raise RuntimeError("No current NIFTY futures contract in instrument master")
+        raise RuntimeError(
+            f"No current {INDEX_SYMBOL} futures contract in instrument master"
+        )
     return str(rows.iloc[0]["SEM_SMST_SECURITY_ID"])
 
 
 def option_lot_size(master, security_id):
-    rows = master[
-        (master["SEM_EXM_EXCH_ID"] == "NSE")
-        & (master["SEM_INSTRUMENT_NAME"] == "OPTIDX")
-        & (master["SEM_SMST_SECURITY_ID"] == str(security_id))
-        & master["SEM_TRADING_SYMBOL"].str.startswith(
-            f"{INDEX_SYMBOL}-", na=False
-        )
-    ]
-    if len(rows) != 1:
-        raise RuntimeError("Option contract is missing or ambiguous in instrument master")
-    lot = float(rows.iloc[0]["SEM_LOT_UNITS"])
-    if not math.isfinite(lot) or lot <= 0 or not lot.is_integer():
-        raise RuntimeError("Invalid option lot size in instrument master")
-    return int(lot)
+    return option_contract_metadata(master, security_id, INDEX_SYMBOL)["lot_size"]
 
 
 class DhanTransientDataError(RuntimeError):
@@ -620,17 +618,23 @@ def save_report(path, report):
 
 class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
-                 entry_deadline=None):
+                 entry_deadline=None, index_security_id=None):
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._expiries = None
         self.master = master
         self.future = future
+        self.index_security_id = str(
+            index_security_id if index_security_id is not None
+            else INDEX_SECURITY_ID
+        )
         self.report_path = report_path
         self.report = resume_report if resume_report is not None else {
             "mode": "PAPER_LIVE_DATA",
             "index_symbol": INDEX_SYMBOL,
+            "index_security_id": self.index_security_id,
+            "index_exchange_segment": INDEX_EXCHANGE_SEGMENT,
             "started_at": datetime.now(IST).isoformat(),
             "futures_security_id": future,
             "live_orders_enabled": False,
@@ -830,22 +834,18 @@ class PaperLive:
         events = []
         current_stop = trail["stop_price"]
         if gain >= activation:
-            initial_floor = entry + activation - step
-            if current_stop is None:
-                current_stop = max(initial_floor, Decimal(str(position["stop_loss"])))
+            previous_stop = (
+                Decimal(str(current_stop))
+                if current_stop is not None
+                else Decimal(str(position["stop_loss"]))
+            )
+            next_stop = max(previous_stop, Decimal(str(peak)) - step)
+            if next_stop > previous_stop:
+                reason = "TRAIL_ARMED" if current_stop is None else "TRAIL_STEPPED"
+                current_stop = next_stop
                 trail["stop_price"] = float(current_stop)
-                events.append(("TRAIL_ARMED", activation))
-            else:
-                current_stop = Decimal(str(current_stop))
-            reached_steps = int((gain - activation) // step)
-            for step_number in range(1, reached_steps + 1):
-                next_stop = initial_floor + step_number * step
-                if next_stop > current_stop:
-                    current_stop = next_stop
-                    trail["stop_price"] = float(current_stop)
-                    events.append((
-                        "TRAIL_STEPPED", activation + step_number * step
-                    ))
+                position["stop_loss"] = float(current_stop)
+                events.append((reason, gain))
         if peak != previous_peak or events:
             self.persist()
         for reason, threshold in events:
@@ -900,16 +900,24 @@ class PaperLive:
             stop_points = PAPER_LIVE_ATR_STOP_MULTIPLIER * atr
             target_points = PAPER_LIVE_ATR_TARGET_MULTIPLIER * atr
         if self._expiries is None:
+            if not self.index_security_id:
+                raise RuntimeError("BANKNIFTY index ID was not resolved from instrument master")
             expiries = self.request_data(
-                "data", self.client.expiry_list, INDEX_ID, INDEX_EXCHANGE_SEGMENT
+                "data", self.client.expiry_list, int(self.index_security_id),
+                INDEX_EXCHANGE_SEGMENT
             ).get("data")
             if not isinstance(expiries, list):
                 raise ValueError("Invalid option expiry response")
             self._expiries = expiries
         expiries = self._expiries
-        expiry = select_active_expiry(expiries, now.date())
+        expiry = (
+            select_banknifty_monthly_expiry(expiries, now.date())
+            if _is_banknifty_symbol(INDEX_SYMBOL)
+            else select_active_expiry(expiries, now.date())
+        )
         chain = self.request_data(
-            "chain", self.client.option_chain, INDEX_ID, INDEX_EXCHANGE_SEGMENT, expiry
+            "chain", self.client.option_chain, int(self.index_security_id),
+            INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
         if not isinstance(chain, dict) or not chain.get("oc"):
             raise ValueError("Invalid option chain")
@@ -917,10 +925,21 @@ class PaperLive:
         if not math.isfinite(spot) or spot <= 0:
             raise ValueError("Invalid index price in option chain")
         strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
-        security_id = str(chain["oc"][strike][side]["security_id"])
+        contract = chain["oc"][strike][side]
+        if not isinstance(contract, dict) or contract.get("security_id") is None:
+            raise ValueError("Selected option contract has no security ID")
+        security_id = str(contract["security_id"])
         if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
             return
-        lot_size = option_lot_size(self.master, security_id)
+        metadata = option_contract_metadata(
+            self.master,
+            security_id,
+            INDEX_SYMBOL,
+            expiry=expiry,
+            strike=float(strike),
+            option_type=side,
+        )
+        lot_size = metadata["lot_size"]
         quantity = lot_size * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
@@ -935,7 +954,8 @@ class PaperLive:
             print("Entry skipped: entry window closed while fetching data", flush=True)
             return
         self.position = {
-            "security_id": security_id, "expiry": expiry, "strike": float(strike),
+            "security_id": security_id, "expiry": metadata["expiry"],
+            "strike": metadata["strike"], "tick_size": metadata["tick_size"],
             "side": side.upper(), "quantity": quantity, "lot_size": lot_size,
             "lots": NUM_LOTS, "entry_price": ask,
             "entry_time": entry_now.isoformat(),
@@ -965,6 +985,7 @@ class PaperLive:
             },
             "step_trail": {"peak_bid": None, "stop_price": None},
             "stop_loss": max(0.05, ask - stop_points),
+            "initial_stop_loss": max(0.05, ask - stop_points),
             "target": ask + target_points,
         }
         self.persist()
@@ -988,7 +1009,8 @@ class PaperLive:
                 if now.astimezone(IST).time() >= clock_time(15, 0)
                 else "SESSION_CUTOFF"
             )
-        if not reason and bid <= position["stop_loss"]:
+        initial_stop = position.get("initial_stop_loss", position["stop_loss"])
+        if not reason and bid <= initial_stop:
             reason = "STOP_LOSS"
         if not reason and bid >= position["target"]:
             reason = "TARGET"
@@ -1095,6 +1117,7 @@ def main():
         else:
             print("Paper session stopped before data became available", flush=True)
             return
+        index_security_id = select_index(master)
         future = select_future(master, now.date())
         if resume_report is not None and resume_report.get("futures_security_id") != future:
             raise RuntimeError("Existing report uses a different futures contract; reconcile it first")
@@ -1107,7 +1130,7 @@ def main():
         )
         bot = PaperLive(
             client, master, future, report_path, resume_report,
-            entry_deadline=deadline,
+            entry_deadline=deadline, index_security_id=index_security_id,
         )
         next_candle_check = 0.0
         failed = False

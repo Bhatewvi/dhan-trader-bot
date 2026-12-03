@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+from pathlib import Path
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -58,6 +59,42 @@ def test_live_mode_is_fail_closed_when_flags_are_missing(monkeypatch):
 
     with pytest.raises(RuntimeError, match="fail-closed"):
         config.validate_live_mode("LIVE")
+
+
+def test_env_example_is_paper_only_and_contains_no_credentials():
+    env_path = Path(__file__).parents[1] / ".env.example"
+    values = dict(
+        line.split("=", 1)
+        for line in env_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line
+    )
+    assert values["TRADING_MODE"] == "PAPER"
+    assert values["PAPER_TRADING"] == "true"
+    for name in (
+        "LIVE_TRADING_MODE",
+        "ALLOW_LIVE_ORDERS",
+        "LIVE_FEED_VALIDATED",
+        "LIVE_ORDER_GUARD_VALIDATED",
+    ):
+        assert values[name] == "false"
+    for name in (
+        "DHAN_CLIENT_ID",
+        "DHAN_ACCESS_TOKEN",
+        "DHAN_PIN",
+        "DHAN_TOTP_CODE",
+        "DHAN_TOTP_SECRET",
+    ):
+        assert values[name] == ""
+    assert values["INDEX_SYMBOL"] == "BANKNIFTY"
+    assert values["INDEX_SECURITY_ID"] == ""
+    assert values["INDEX_EXCHANGE_SEGMENT"] == "IDX_I"
+    assert values["LOT_SIZE"] == "30"
+    assert values["TICK_SIZE"] == "0.05"
+    assert values["STRIKE_INTERVAL"] == "100"
+    assert values["STOP_LOSS_POINTS"] == "20.0"
+    assert values["TARGET_POINTS"] == "40.0"
+    assert values["TRAILING_ACTIVATION_POINTS"] == "25.0"
+    assert values["TRAILING_STEP_POINTS"] == "5.0"
 
 
 def test_live_bot_is_not_constructed_without_guards(monkeypatch):

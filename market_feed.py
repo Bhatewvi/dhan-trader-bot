@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from dhanhq import MarketFeed
 
-from config import get_dhan_context, INDEX_SECURITY_ID
+from config import get_dhan_context
 from models import Tick
 from utils import async_retry, logger
 
@@ -74,8 +74,8 @@ class MarketFeedHandler:
         self.instruments.append((exchange, security_id, mode))
         logger.info(f"Added instrument: {security_id} on exchange {exchange}")
 
-    def add_index(self, security_id: str = INDEX_SECURITY_ID):
-        """Add the configured NIFTY index for subscription."""
+    def add_index(self, security_id: str):
+        """Add a master-resolved index security ID for subscription."""
         # Index is on IDX segment
         self.instruments.append((MarketFeed.IDX, security_id, MarketFeed.Full))
         logger.info(f"Added index: {security_id}")
@@ -84,6 +84,18 @@ class MarketFeedHandler:
         """Add an option contract for subscription."""
         self.instruments.append((MarketFeed.NSE_FNO, security_id, MarketFeed.Full))
         logger.info(f"Added option: {security_id}")
+
+    async def subscribe_option(self, security_id: str) -> None:
+        """Subscribe to an active option contract after the feed is connected."""
+        instrument = (MarketFeed.NSE_FNO, str(security_id), MarketFeed.Full)
+        if instrument not in self.instruments:
+            await self.subscribe([instrument])
+
+    async def unsubscribe_option(self, security_id: str) -> None:
+        """Unsubscribe from an option contract after its position is closed."""
+        instrument = (MarketFeed.NSE_FNO, str(security_id), MarketFeed.Full)
+        if instrument in self.instruments:
+            await self.unsubscribe([instrument])
 
     async def _process_message(self, message: dict) -> None:
         """
@@ -308,10 +320,16 @@ class MockMarketFeed(MarketFeedHandler):
     Generates simulated tick data.
     """
 
-    def __init__(self, tick_queue: asyncio.Queue, base_price: float = 48000.0):
+    def __init__(
+        self,
+        tick_queue: asyncio.Queue,
+        base_price: float = 48000.0,
+        security_id: str = "PAPER_BANKNIFTY",
+    ):
         super().__init__(tick_queue)
         self.base_price = base_price
         self._price = base_price
+        self.security_id = str(security_id)
 
     async def connect(self) -> None:
         """Simulate connection."""
@@ -332,7 +350,7 @@ class MockMarketFeed(MarketFeedHandler):
                 self._price += change
 
                 tick = Tick(
-                    security_id=INDEX_SECURITY_ID,
+                    security_id=self.security_id,
                     ltp=self._price,
                     timestamp=datetime.now(ZoneInfo("Asia/Kolkata")),
                     volume=random.randint(100, 1000),
