@@ -201,13 +201,27 @@ the existing strategy and do not affect protective exits:
 PAPER_LIVE_STOP_COOLDOWN_SECONDS=0
 PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=0
 PAPER_LIVE_MAX_SPREAD_BPS=0
+PAPER_LIVE_ITM_STEPS=0
 PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION=false
 PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS=0.0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
 ```
 
-Zero disables each numeric filter. The cooldown applies to the same contract
+`PAPER_LIVE_ITM_STEPS` is a non-negative integer, default `0` (ATM); `1` or `2`
+select shallow ITM contracts in PAPER LIVE DATA only (menu 6/7). Starting at
+the nearest available same-side strike to option-chain spot, calls step lower
+and puts step higher through the sorted chain, including irregular gaps.
+The selector clamps at the chain boundary, but rejects with a structured warning
+if a positive offset cannot select a strictly ITM strike. ATM ties retain the
+chain's existing order. Selected contracts still require scrip-master validation
+for expiry, strike, side and metadata, and all existing entry/risk guards.
+Structured selection/quote-rejection logs and saved trades record the requested
+steps and spot reference. This is strike-based, not delta-based selection.
+The separate PAPER/LIVE engine is unchanged. Local `.env` is not changed;
+setting this value requires a clean session restart, never a mid-session reload.
+
+Zero disables each other numeric filter. The cooldown applies to the same contract
 after a stop; the consecutive gross-loss cap stops further entries for the
 session once reached. Both use the saved trade history after resume. Spread
 is measured in basis points of the best-bid/ask midpoint, using the current

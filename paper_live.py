@@ -33,6 +33,7 @@ from config import (
     PAPER_LIVE_ENTRY_END_TIME,
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS,
+    PAPER_LIVE_ITM_STEPS,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
@@ -594,6 +595,31 @@ def executable_quote(
     return bid, ask, trade_time
 
 
+def select_option_strike(contracts, spot, side, itm_steps):
+    """Walk available same-side strikes from ATM, preserving ATM tie ordering."""
+    if side not in ("ce", "pe") or not isinstance(itm_steps, int) or itm_steps < 0:
+        raise ValueError("Invalid option side or ITM steps")
+    valid = {}
+    for key, sides in contracts.items():
+        strike = float(key)
+        if not math.isfinite(strike) or strike <= 0:
+            raise ValueError("Invalid option chain strike")
+        contract = sides.get(side) if isinstance(sides, dict) else None
+        if isinstance(contract, dict) and contract.get("security_id") not in (None, "", 0, "0"):
+            valid[key] = strike
+    if not valid:
+        raise ValueError("No available contracts for the requested option side")
+    atm = min(valid, key=lambda key: abs(valid[key] - spot))
+    strikes = sorted(valid, key=valid.get)
+    offset = -itm_steps if side == "ce" else itm_steps
+    selected = strikes[max(0, min(len(strikes) - 1, strikes.index(atm) + offset))]
+    if itm_steps and not (
+        valid[selected] < spot if side == "ce" else valid[selected] > spot
+    ):
+        raise ValueError("No ITM strike available in the requested direction")
+    return selected
+
+
 def signal_side(indicators):
     """Map indicator values to the existing CE/PE state conditions."""
     if indicators is None:
@@ -824,7 +850,7 @@ class PaperLive:
             except RuntimeError as error:
                 raise RuntimeError(f"{kind} request: {error}") from error
 
-    def log_quote_rejection(self, error, option_side=None, strike=None):
+    def log_quote_rejection(self, error, option_side=None, strike=None, selection=None):
         key = (error.context["security_id"], error.context["order_side"], error.reason)
         now = time.monotonic()
         previous, suppressed = self._quote_rejection_logs.get(key, (float("-inf"), 0))
@@ -839,6 +865,7 @@ class PaperLive:
                 and strike > 0 else "NOT_OBSERVED"
             ),
             "suppressed_repeats": suppressed,
+            **(selection or {}),
         }
         logger.warning(
             "PAPER_QUOTE_REJECTED %s",
@@ -849,6 +876,7 @@ class PaperLive:
     def quote(
         self, security_id, quantity, side, details=None, *,
         option_side=None, strike=None, protective_exit=False,
+        selection=None,
     ):
         data = self.request_data(
             "quote",
@@ -867,7 +895,7 @@ class PaperLive:
                 protective_exit=protective_exit,
             )
         except QuoteRejection as error:
-            self.log_quote_rejection(error, option_side, strike)
+            self.log_quote_rejection(error, option_side, strike, selection)
             raise
 
     def entry_window_open(self, now):
@@ -1029,7 +1057,19 @@ class PaperLive:
         spot = float(chain["last_price"])
         if not math.isfinite(spot) or spot <= 0:
             raise ValueError("Invalid index price in option chain")
-        strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
+        selection = {"itm_steps": PAPER_LIVE_ITM_STEPS, "spot_reference": spot}
+        try:
+            strike = select_option_strike(chain["oc"], spot, side, PAPER_LIVE_ITM_STEPS)
+        except ValueError as error:
+            logger.warning(
+                "PAPER_OPTION_REJECTED %s",
+                json.dumps({
+                    **selection, "option_side": side.upper(), "expiry": expiry,
+                    "reason": str(error), "security_id": "NOT_OBSERVED",
+                    "strike": "NOT_OBSERVED",
+                }, separators=(",", ":"), allow_nan=False),
+            )
+            return
         contract = chain["oc"][strike][side]
         if not isinstance(contract, dict) or contract.get("security_id") is None:
             raise ValueError("Selected option contract has no security ID")
@@ -1044,6 +1084,13 @@ class PaperLive:
             strike=float(strike),
             option_type=side,
         )
+        logger.info(
+            "PAPER_OPTION_SELECTED %s",
+            json.dumps({
+                **selection, "strike": float(strike), "security_id": security_id,
+                "option_side": side.upper(), "expiry": expiry,
+            }, separators=(",", ":"), allow_nan=False),
+        )
         lot_size = metadata["lot_size"]
         quantity = lot_size * NUM_LOTS
         if quantity <= 0:
@@ -1052,6 +1099,7 @@ class PaperLive:
         _, ask, trade_time = self.quote(
             security_id, quantity, "buy", quote_details,
             option_side=side.upper(), strike=float(strike),
+            selection=selection,
         )
         entry_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
@@ -1066,6 +1114,7 @@ class PaperLive:
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
+            "strike_selection": selection,
             "entry_controls": {
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,

@@ -104,6 +104,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
@@ -455,6 +456,96 @@ def make_entry_bot(tmp_path, atr=None):
     return PaperLive(
         client, master, "2", tmp_path / "report.json", index_security_id="25"
     )
+
+
+@pytest.mark.parametrize("interval", [50, 100])
+@pytest.mark.parametrize("side,direction", [("ce", -1), ("pe", 1)])
+@pytest.mark.parametrize("steps", [0, 1, 2, 20])
+def test_itm_selection_walks_available_chain_strikes(interval, side, direction, steps):
+    spot = 64000
+    values = [spot + offset * interval for offset in range(-2, 3)]
+    contracts = {str(value): {side: {"security_id": value}} for value in reversed(values)}
+    selected = paper_live.select_option_strike(contracts, spot, side, steps)
+    assert float(selected) == spot + direction * min(steps, 2) * interval
+
+
+def test_itm_selection_preserves_atm_ties_and_skips_unavailable_sides():
+    contracts = {
+        "64100": {"ce": {"security_id": 1}},
+        "64000": {"ce": {"security_id": 2}},
+        "63950": {"pe": {"security_id": 3}},
+        "63800": {"ce": {"security_id": 4}},
+    }
+    assert paper_live.select_option_strike(contracts, 64050, "ce", 0) == "64100"
+    assert paper_live.select_option_strike(contracts, 64050, "ce", 2) == "63800"
+
+
+@pytest.mark.parametrize("side,spot", [("ce", 63900), ("pe", 64100)])
+def test_itm_selection_rejects_boundary_without_an_itm_contract(side, spot):
+    with pytest.raises(ValueError, match="No ITM strike"):
+        paper_live.select_option_strike(
+            {"64000": {side: {"security_id": 123}}}, spot, side, 1
+        )
+
+
+@pytest.mark.parametrize("side", ["ce", "pe"])
+@pytest.mark.parametrize("rejection", [None, "SPREAD_LIMIT", "LTT_FUTURE", "LTT_STALE"])
+def test_itm_entry_uses_selected_contract_and_preserves_quote_guards(
+    tmp_path, monkeypatch, caplog, side, rejection
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 1)
+    bot = make_entry_bot(tmp_path)
+    selected = 63900 if side == "ce" else 64100
+    bot.master["SEM_STRIKE_PRICE"] = str(selected)
+    bot.master["SEM_OPTION_TYPE"] = side.upper()
+    bot.client.option_chain.return_value["data"]["data"]["oc"] = {
+        "64000": {side: {"security_id": 456}},
+        str(selected): {side: {"security_id": 123}},
+    }
+    signal = LONG_SIGNAL if side == "ce" else {
+        "close": 90, "ema_9": 100, "vwap": 105, "rsi": 30,
+    }
+    if rejection == "SPREAD_LIMIT":
+        monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 25)
+    elif rejection:
+        observed = NOW + timedelta(seconds=1) if rejection == "LTT_FUTURE" else NOW - timedelta(seconds=31)
+        bot.client.quote_data.return_value["data"] = quote(observed, quantity=130)
+    with caplog.at_level("INFO"):
+        if rejection:
+            with pytest.raises(paper_live.QuoteRejection):
+                bot.maybe_enter(signal, NOW)
+            assert bot.position is None
+            context = next(
+                json.loads(record.message.split("PAPER_QUOTE_REJECTED ", 1)[1])
+                for record in caplog.records if "PAPER_QUOTE_REJECTED " in record.message
+            )
+            assert context["reason"] == rejection
+        else:
+            bot.maybe_enter(signal, NOW)
+            assert bot.position["strike"] == selected
+            assert bot.position["strike_selection"] == {
+                "itm_steps": 1, "spot_reference": 64000,
+            }
+            context = next(
+                json.loads(record.message.split("PAPER_OPTION_SELECTED ", 1)[1])
+                for record in caplog.records if "PAPER_OPTION_SELECTED " in record.message
+            )
+    assert context["strike"] == selected
+    assert context["itm_steps"] == 1
+    assert context["spot_reference"] == 64000
+    assert context["security_id"] == "123"
+    bot.client.quote_data.assert_called_once_with({"NSE_FNO": [123]})
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_itm_entry_without_itm_contract_logs_rejection(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 1)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    assert "PAPER_OPTION_REJECTED" in caplog.text
+    bot.client.quote_data.assert_not_called()
 
 
 def make_open_banknifty_position(tmp_path, monkeypatch):

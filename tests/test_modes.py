@@ -100,6 +100,18 @@ def test_env_example_is_paper_only_and_contains_no_credentials():
     assert values["PAPER_LIVE_MAX_CONSECUTIVE_LOSSES"] == "0"
 
 
+@pytest.mark.parametrize("value", ["-1", "1.5", "nan", "abc"])
+def test_itm_steps_reject_invalid_configuration(monkeypatch, value):
+    with monkeypatch.context() as environment:
+        environment.setenv("PAPER_LIVE_ITM_STEPS", value)
+        try:
+            with pytest.raises(ValueError, match="PAPER_LIVE_ITM_STEPS"):
+                importlib.reload(config)
+        finally:
+            environment.setenv("PAPER_LIVE_ITM_STEPS", "0")
+            importlib.reload(config)
+
+
 def test_exit_future_tolerance_is_bounded(monkeypatch):
     monkeypatch.setenv("PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS", "2.1")
     try:
