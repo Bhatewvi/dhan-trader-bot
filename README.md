@@ -207,7 +207,23 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=0
 PAPER_LIVE_MAX_SPREAD_BPS=0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
+PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-15:00
 ```
+
+`PAPER_LIVE_TRADING_WINDOWS` (default `09:25-11:30,13:30-15:00`) is a
+comma-separated list of IST (`Asia/Kolkata`) `HH:MM-HH:MM` windows, each start
+inclusive and end exclusive, ascending and non-overlapping. New entries are
+allowed only inside a window, so the default skips pre-09:25 opening noise,
+the 11:30-13:30 lull (including the 11:45-13:15 midday consolidation, where
+breakout signals tend to chop and stop out) and post-15:00 close risk. The
+check runs before any expiry-list, option-chain or quote request, so blocked
+periods spend no DhanHQ rate-limit budget, and a single notice is printed per
+blocked period. It only gates entries: open positions keep evaluating stop,
+target, step trail, max hold and the 15:00 cutoff. An empty or malformed
+value fails at startup rather than allowing unrestricted entries.
+`PAPER_LIVE_ENTRY_START_TIME` / `PAPER_LIVE_ENTRY_END_TIME`, when set, further
+narrow these windows. The unused `NO_TRADE_MIDDAY_START`/`END` settings do not
+gate entries; use `PAPER_LIVE_TRADING_WINDOWS`.
 
 Zero disables each numeric filter. The cooldown applies to the same contract
 after a stop; the consecutive gross-loss cap stops further entries for the
