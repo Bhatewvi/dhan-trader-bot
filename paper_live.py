@@ -38,6 +38,7 @@ from config import (
     PAPER_LIVE_EXPIRY_DAY_MODE,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
+    PAPER_LIVE_TRADING_WINDOWS,
     OPTION_EXCHANGE_SEGMENT,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
@@ -280,6 +281,11 @@ def session_window(now):
             "(15:00 IST safety cutoff)"
         )
     return start, end
+
+
+def format_trading_window(window):
+    start, end = window
+    return f"{start.isoformat(timespec='minutes')}-{end.isoformat(timespec='minutes')}"
 
 
 def load_master():
@@ -724,6 +730,23 @@ class PaperLive:
             now < trading_deadline(now, TRADING_END_TIME)
             and (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
             and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
+            and any(start <= current < end for start, end in PAPER_LIVE_TRADING_WINDOWS)
+        )
+
+    def entry_pause_notice(self, now):
+        current = now.astimezone(IST)
+        next_start = next(
+            (start for start, _ in PAPER_LIVE_TRADING_WINDOWS if start > current.time()), None
+        )
+        windows = ",".join(format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS)
+        resume = (
+            f"next window opens {next_start.isoformat(timespec='minutes')}"
+            if next_start is not None else "no further window today"
+        )
+        self.guard_notice(
+            ("entry_window", current.date(), next_start),
+            f"Entries paused outside entry windows {windows} IST at "
+            f"{current.isoformat(timespec='minutes')}; {resume}. Open positions keep exiting normally.",
         )
 
     def loss_limit_reached(self):
@@ -778,9 +801,13 @@ class PaperLive:
         if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
             return
         entry_check_now = datetime.now(IST)
-        if ((self.entry_deadline is not None and entry_check_now >= self.entry_deadline)
-                or not self.entry_window_open(entry_check_now) or self.loss_limit_reached()
-                or self.daily_trade_limit_reached(entry_check_now)):
+        if self.entry_deadline is not None and entry_check_now >= self.entry_deadline:
+            return
+        # Gate before any expiry/option-chain/quote request so blocked periods spend no API budget.
+        if not self.entry_window_open(entry_check_now):
+            self.entry_pause_notice(entry_check_now)
+            return
+        if self.loss_limit_reached() or self.daily_trade_limit_reached(entry_check_now):
             return
         side = signal_side(indicators)
         if side is None:
@@ -881,6 +908,9 @@ class PaperLive:
                     PAPER_LIVE_ENTRY_END_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_END_TIME is not None else None
                 ),
+                "trading_windows": [
+                    format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS
+                ],
                 "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
                 "stop_points": STOP_LOSS_POINTS,
                 "target_points": TARGET_POINTS,
