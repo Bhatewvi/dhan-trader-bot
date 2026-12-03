@@ -326,6 +326,40 @@ if (
 ):
     raise ValueError("PAPER_LIVE_ENTRY_START_TIME must precede PAPER_LIVE_ENTRY_END_TIME")
 
+DEFAULT_PAPER_LIVE_TRADING_WINDOWS = "09:25-11:30,13:30-15:00"
+
+
+def parse_trading_windows(raw: str, name: str = "PAPER_LIVE_TRADING_WINDOWS"):
+    """Parse comma-separated IST ``HH:MM-HH:MM`` entry windows, each half-open [start, end).
+
+    Windows must be non-empty, valid 24-hour times, start < end, ascending and
+    non-overlapping. Any malformed value raises so entries fail closed.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{name} must list at least one HH:MM-HH:MM window")
+    windows = []
+    for part in raw.split(","):
+        match = re.fullmatch(r"\s*(\d{2}:\d{2})-(\d{2}:\d{2})\s*", part)
+        if not match:
+            raise ValueError(f"{name} entry {part.strip()!r} must be HH:MM-HH:MM")
+        try:
+            start, end = (time.fromisoformat(value) for value in match.groups())
+        except ValueError as error:
+            raise ValueError(f"{name} entry {part.strip()!r} has an invalid time") from error
+        if start >= end:
+            raise ValueError(f"{name} entry {part.strip()!r} must start before it ends")
+        if windows and start < windows[-1][1]:
+            raise ValueError(f"{name} windows must be ascending and non-overlapping")
+        windows.append((start, end))
+    return tuple(windows)
+
+
+# New entries only inside these IST windows; the default skips pre-09:25 opening noise,
+# the 11:30-13:30 midday chop (incl. 11:45-13:15) and post-15:00 close risk. Exits are never gated.
+PAPER_LIVE_TRADING_WINDOWS = parse_trading_windows(
+    os.getenv("PAPER_LIVE_TRADING_WINDOWS", DEFAULT_PAPER_LIVE_TRADING_WINDOWS)
+)
+
 # =============================================================================
 # RATE LIMITING
 # =============================================================================

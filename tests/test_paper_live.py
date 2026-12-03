@@ -107,6 +107,9 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
+    monkeypatch.setattr(
+        paper_live, "PAPER_LIVE_TRADING_WINDOWS", ((clock_time(0, 0), clock_time(23, 59)),)
+    )
     monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_STOP_MULTIPLIER", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
@@ -914,6 +917,150 @@ def test_entry_window_is_rechecked_after_quote(tmp_path, monkeypatch):
     )
     bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
     assert bot.position is None
+
+
+DEFAULT_WINDOWS = config.parse_trading_windows(config.DEFAULT_PAPER_LIVE_TRADING_WINDOWS)
+
+
+def at_ist(hour, minute):
+    return datetime.combine(NOW.date(), clock_time(hour, minute), tzinfo=IST)
+
+
+@pytest.fixture
+def window_clock(monkeypatch):
+    """Default IST entry windows plus a settable clock; returns a one-item list holding 'now'."""
+    current = [NOW]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0].astimezone(tz) if tz is not None else current[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRADING_WINDOWS", DEFAULT_WINDOWS)
+    return current
+
+
+def test_default_trading_windows_skip_midday_chop():
+    assert config.DEFAULT_PAPER_LIVE_TRADING_WINDOWS == "09:25-11:30,13:30-15:00"
+    assert DEFAULT_WINDOWS == (
+        (clock_time(9, 25), clock_time(11, 30)), (clock_time(13, 30), clock_time(15, 0)),
+    )
+
+
+@pytest.mark.parametrize("hour, minute", [(9, 25), (10, 0), (11, 29), (13, 30), (14, 59)])
+def test_entries_allowed_inside_ist_windows(tmp_path, window_clock, hour, minute):
+    window_clock[0] = at_ist(hour, minute)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    assert bot.position["entry_controls"]["trading_windows"] == ["09:25-11:30", "13:30-15:00"]
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "hour, minute", [(9, 20), (11, 30), (11, 35), (11, 45), (12, 30), (13, 15), (15, 5)]
+)
+def test_entries_blocked_outside_windows_without_api_calls(
+    tmp_path, window_clock, capsys, hour, minute
+):
+    window_clock[0] = at_ist(hour, minute)
+    bot = make_entry_bot(tmp_path)
+    for _ in range(3):
+        bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+    bot.client.option_chain.assert_not_called()
+    bot.client.quote_data.assert_not_called()
+    bot.client.place_order.assert_not_called()
+    assert capsys.readouterr().out.count("Entries paused outside entry windows") == 1
+
+
+def test_pause_notice_prints_once_per_blocked_period(tmp_path, window_clock, capsys):
+    bot = make_entry_bot(tmp_path)
+    for hour, minute in [(11, 35), (11, 45), (12, 30), (13, 15), (13, 29)]:
+        window_clock[0] = at_ist(hour, minute)
+        bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    out = capsys.readouterr().out
+    assert out.count("Entries paused outside entry windows") == 1
+    assert "next window opens 13:30" in out
+    window_clock[0] = at_ist(13, 30)
+    (tmp_path / "fresh").mkdir()
+    bot.client.quote_data.return_value = make_entry_bot(tmp_path / "fresh").client.quote_data.return_value
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    assert bot.client.option_chain.call_count == 1
+
+
+def lull_position(tmp_path, monkeypatch, window_clock):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 600)
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "BANKNIFTY")
+    monkeypatch.setattr(paper_live, "INDEX_SECURITY_ID", "25")
+    window_clock[0] = at_ist(11, 20)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    window_clock[0] = at_ist(12, 0)
+    assert not bot.entry_window_open(window_clock[0])
+    return bot
+
+
+@pytest.mark.parametrize("exit_reason", ["STOP_LOSS", "TARGET"])
+def test_open_position_exits_normally_during_midday_lull(
+    tmp_path, monkeypatch, window_clock, exit_reason
+):
+    bot = lull_position(tmp_path, monkeypatch, window_clock)
+    entry = bot.position["entry_price"]
+    level = bot.position["stop_loss"] if exit_reason == "STOP_LOSS" else bot.position["target"]
+    set_exit_bid(bot, level - entry, window_clock[0])
+    bot.maybe_exit()
+    assert bot.position is None
+    trade = bot.report["closed_trades"][0]
+    assert trade["exit_reason"] == exit_reason
+    assert trade["exit_time"] == window_clock[0].isoformat()
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is None
+    assert bot.client.option_chain.call_count == 1
+    bot.client.place_order.assert_not_called()
+
+
+def test_trailing_stop_arms_and_exits_during_midday_lull(tmp_path, monkeypatch, window_clock):
+    bot = lull_position(tmp_path, monkeypatch, window_clock)
+    entry = bot.position["entry_price"]
+    bot.position["target"] = entry + 1000
+    set_exit_bid(bot, 30, window_clock[0])
+    bot.maybe_exit()
+    assert bot.position is not None
+    trail_stop = bot.position["step_trail"]["stop_price"]
+    assert trail_stop is not None and entry < trail_stop < entry + 30
+    window_clock[0] = at_ist(12, 30)
+    set_exit_bid(bot, trail_stop - entry, window_clock[0])
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][0]["exit_reason"] == "TRAILING_STOP"
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [
+    "", "   ", "11:30-09:25", "09:25-09:25", "9:25-11:30", "25:00-26:00", "09:60-10:00",
+    "09:25-11:30,", "09:25-11:30,11:00-12:00", "13:30-15:00,09:25-11:30",
+    "09:25 11:30", "09:25-11:30;13:30-15:00", "09:25\u201311:30",
+])
+def test_invalid_trading_windows_fail_closed(value):
+    with pytest.raises(ValueError, match="PAPER_LIVE_TRADING_WINDOWS"):
+        config.parse_trading_windows(value)
+
+
+def test_trading_windows_tolerate_spaces_and_keep_live_guards_off():
+    assert config.parse_trading_windows(" 09:25-11:30 , 13:30-15:00 ") == DEFAULT_WINDOWS
+    assert config.parse_trading_windows("09:25-11:30,11:30-12:00")[1][0] == clock_time(11, 30)
+    assert config.LIVE_TRADING_MODE is False
+    assert config.ALLOW_LIVE_ORDERS is False
+    assert config.LIVE_FEED_VALIDATED is False
+    assert config.LIVE_ORDER_GUARD_VALIDATED is False
 
 
 def test_loss_cap_and_contract_cooldown_survive_resume(tmp_path, monkeypatch):
