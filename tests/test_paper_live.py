@@ -111,6 +111,12 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ATR_TARGET_MULTIPLIER", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ENABLED", True)
     monkeypatch.setattr(paper_live, "NUM_LOTS", 2)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADE_RISK", 0, raising=False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_ENTRY_END_TIME", None, raising=False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_HOLIDAYS", frozenset(), raising=False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ARM_POINTS", 25, raising=False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_LOCK_POINTS", 20, raising=False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_STEP_POINTS", 5, raising=False)
 
 
 def historical(count=18):
@@ -350,6 +356,200 @@ def test_latest_atr_requires_warmup_and_averages_true_range():
     frame = completed_candles(historical(), NOW)
     assert paper_live.latest_atr(frame) == pytest.approx(3.0)
     assert paper_live.latest_atr(frame.iloc[:14]) is None
+
+
+@pytest.mark.parametrize("body", [b"", b'{"errorCode":"RL001"}'])
+def test_rate_limit_transport_preserves_retry_after(body):
+    transport = paper_live.PaperMarketDataHTTP("test-client", "test-token")
+    response = requests.Response()
+    response.status_code = 429
+    response._content = body
+    response.headers["Retry-After"] = "12"
+    with pytest.raises(paper_live.DhanRateLimitError) as caught:
+        paper_live.response_data(transport._parse_response(response))
+    assert caught.value.retry_after == 12
+
+
+def test_rate_limit_cooldown_survives_calls_without_blocking_other_endpoints(
+    tmp_path, monkeypatch
+):
+    elapsed = [0.0]
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(
+        paper_live.time, "sleep",
+        lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds),
+    )
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    limited = Mock(return_value={
+        "status": "failure", "http_status": 429, "retry_after": 12,
+    })
+    with pytest.raises(paper_live.DhanRateLimitError):
+        bot.request_data("chain", limited)
+    assert limited.call_count == 1
+    assert elapsed[0] == 0
+    available = Mock(return_value={"status": "success", "data": {}})
+    with pytest.raises(paper_live.DhanRateLimitError, match="cooldown"):
+        bot.request_data("data", available)
+    available.assert_not_called()
+    assert bot.request_data("quote", available) == {}
+    elapsed[0] = 12
+    assert bot.request_data("chain", available) == {}
+
+
+def test_repeated_rate_limits_back_off_across_request_calls(tmp_path, monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(
+        paper_live.time, "sleep",
+        lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds),
+    )
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    limited = Mock(return_value={"status": "failure", "http_status": 429})
+    with pytest.raises(paper_live.DhanRateLimitError):
+        bot.request_data("quote", limited)
+    assert limited.call_count == 3
+    assert elapsed[0] == 6
+    with pytest.raises(paper_live.DhanRateLimitError, match="cooldown"):
+        bot.request_data("quote", limited)
+    assert limited.call_count == 3
+    elapsed[0] = 14
+    with pytest.raises(paper_live.DhanRateLimitError):
+        bot.request_data("quote", limited)
+    assert limited.call_count == 4
+    assert elapsed[0] == 14
+
+
+@pytest.mark.parametrize(("budget", "pnl", "expected_quantity"), [
+    (1800, 0, 65), (1600, 0, None), (4000, -3000, 65),
+])
+def test_trade_risk_sizing_uses_whole_lots_and_remaining_daily_budget(
+    tmp_path, monkeypatch, budget, pnl, expected_quantity
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADE_RISK", budget)
+    monkeypatch.setattr(paper_live, "SLIPPAGE_BUFFER", 5)
+    monkeypatch.setattr(paper_live, "MAX_DAILY_LOSS", 5000)
+    monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20)
+    bot = make_entry_bot(tmp_path)
+    bot.report["realized_gross_pnl"] = pnl
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    if expected_quantity is None:
+        assert bot.position is None
+        bot.client.quote_data.assert_not_called()
+    else:
+        assert bot.position["quantity"] == expected_quantity
+        controls = bot.position["entry_controls"]
+        assert controls["planned_risk"] == 25 * expected_quantity
+        assert controls["planned_risk"] <= min(budget, 5000 + pnl)
+    bot.client.place_order.assert_not_called()
+
+
+def test_custom_trail_parameters_are_snapshotted_and_legacy_positions_keep_defaults(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ARM_POINTS", 15)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_LOCK_POINTS", 10)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_STEP_POINTS", 2)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_STEP_TRAIL_ARM_POINTS", 25)
+    resumed = PaperLive(
+        bot.client, bot.master, bot.future, bot.report_path,
+        json.loads(bot.report_path.read_text()),
+    )
+    set_exit_bid(resumed, 17)
+    resumed.maybe_exit()
+    assert resumed.position["step_trail"]["stop_price"] == 113
+    set_exit_bid(resumed, 11)
+    resumed.maybe_exit()
+    assert resumed.report["closed_trades"][0]["exit_reason"] == "TRAILING_STOP"
+    legacy = json.loads(bot.report_path.read_text())
+    position = legacy["closed_trades"][0]
+    for key in ("step_trail_arm_points", "step_trail_lock_points", "step_trail_step_points"):
+        position["entry_controls"].pop(key)
+    position["step_trail"] = {"peak_bid": None, "stop_price": None}
+    legacy["open_position"] = position
+    legacy["closed_trades"] = []
+    older = PaperLive(bot.client, bot.master, bot.future, bot.report_path, legacy)
+    set_exit_bid(older, 17)
+    older.maybe_exit()
+    assert older.position["step_trail"]["stop_price"] is None
+    older.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(("expiry", "blocked"), [
+    ("2026-11-30", True), ("2026-12-01", False),
+])
+def test_expiry_cutoff_uses_actual_broker_date_not_weekday(
+    tmp_path, monkeypatch, expiry, blocked
+):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_ENTRY_END_TIME", NOW.time())
+    bot = make_entry_bot(tmp_path)
+    bot.client.expiry_list.return_value = {"status": "success", "data": {"data": [expiry]}}
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert (bot.position is None) == blocked
+    if blocked:
+        bot.client.option_chain.assert_not_called()
+    else:
+        bot.maybe_exit("SESSION_END")
+        assert bot.position is None
+    bot.client.place_order.assert_not_called()
+
+
+def test_quote_crossing_expiry_cutoff_does_not_enter(tmp_path, monkeypatch):
+    current = [NOW - timedelta(seconds=1)]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0]
+
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_ENTRY_END_TIME", NOW.time())
+    bot = make_entry_bot(tmp_path)
+    bot.client.expiry_list.return_value = {
+        "status": "success", "data": {"data": [NOW.date().isoformat()]},
+    }
+
+    def delayed_quote(*args, **kwargs):
+        current[0] = NOW
+        return 100, 101, NOW
+
+    bot.quote = Mock(side_effect=delayed_quote)
+    bot.maybe_enter(LONG_SIGNAL, current[0])
+    bot.quote.assert_called_once()
+    assert bot.position is None
+
+
+def test_configured_holiday_blocks_sessions_and_entries_not_protective_exits(
+    tmp_path, monkeypatch
+):
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_HOLIDAYS", frozenset({NOW.date()}))
+    with pytest.raises(RuntimeError, match="holiday"):
+        session_window(NOW)
+    assert not bot.entry_window_open(NOW)
+    bot.maybe_exit("SESSION_END")
+    assert bot.position is None
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    assert len(bot.report["closed_trades"]) == 1
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["2026-02-30", "20261203", "2026-12-03,"])
+def test_holiday_dates_must_be_explicit_valid_iso_dates(monkeypatch, value):
+    monkeypatch.setenv("PAPER_LIVE_HOLIDAYS", value)
+    with pytest.raises(ValueError, match="PAPER_LIVE_HOLIDAYS"):
+        config._paper_holidays()
+
+
+@pytest.mark.parametrize(("arm", "lock", "step"), [
+    (0, 0, 5), (10, 10, 5), (10, -1, 5), (10, 5, 0), (float("nan"), 5, 1),
+])
+def test_invalid_trail_parameters_fail_closed(arm, lock, step):
+    with pytest.raises(ValueError, match="step-trail"):
+        config.validate_paper_step_trail(arm, lock, step)
 
 
 def make_entry_bot(tmp_path, atr=None):
