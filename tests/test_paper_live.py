@@ -725,7 +725,7 @@ def test_daily_trade_cap_counts_only_todays_entries(tmp_path, monkeypatch):
     (["2026-12-03", "2026-12-10"], True),
 ])
 def test_skip_expiry_day_blocks_entries_only_when_nearest_expiry_is_today(
-    tmp_path, monkeypatch, expiries, enters,
+    tmp_path, monkeypatch, capsys, expiries, enters,
 ):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", True)
     bot = make_entry_bot(tmp_path)
@@ -734,8 +734,10 @@ def test_skip_expiry_day_blocks_entries_only_when_nearest_expiry_is_today(
     bot.maybe_enter(LONG_SIGNAL, NOW)
     assert (bot.position is not None) is enters
     if not enters:
+        bot.maybe_enter(LONG_SIGNAL, NOW)
         bot.client.option_chain.assert_not_called()
         bot.client.quote_data.assert_not_called()
+        assert capsys.readouterr().out.count("Entries paused: nearest expiry 2026-11-30") == 1
 
 
 def test_request_limiter_and_rl001_retry(tmp_path, monkeypatch):

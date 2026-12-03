@@ -742,7 +742,19 @@ class PaperLive:
             1 for trade in self.report["closed_trades"]
             if datetime.fromisoformat(trade["entry_time"]).astimezone(IST).date() == today
         )
-        return taken >= PAPER_LIVE_MAX_TRADES_PER_DAY
+        if taken >= PAPER_LIVE_MAX_TRADES_PER_DAY:
+            self.guard_notice(
+                ("max_trades", today),
+                f"Entries paused: daily paper trade cap {PAPER_LIVE_MAX_TRADES_PER_DAY} reached",
+            )
+            return True
+        return False
+
+    def guard_notice(self, key, message):
+        notices = self.__dict__.setdefault("_guard_notices", set())
+        if key not in notices:
+            notices.add(key)
+            print(message, flush=True)
 
     def contract_cooling_down(self, security_id, now):
         if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
@@ -781,6 +793,10 @@ class PaperLive:
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
         if PAPER_LIVE_SKIP_EXPIRY_DAY and str(expiry)[:10] == now.date().isoformat():
+            self.guard_notice(
+                ("skip_expiry", now.date()),
+                f"Entries paused: nearest expiry {str(expiry)[:10]} is today (PAPER_LIVE_SKIP_EXPIRY_DAY)",
+            )
             return
         chain = self.request_data(
             "chain", self.client.option_chain, self.index_id, INDEX_EXCHANGE_SEGMENT, expiry
