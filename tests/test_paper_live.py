@@ -45,7 +45,7 @@ def paper_clock(monkeypatch):
     (200, b"", paper_live.DhanTransientDataError, "NON_JSON_RESPONSE"),
     (200, b"[]", paper_live.DhanTransientDataError, "INVALID_RESPONSE"),
     (401, b'{"errorCode":"DH-901","errorMessage":"private token"}',
-     RuntimeError, "token validity"),
+     paper_live.DhanDataAuthError, "rejected the market-data token"),
     (403, b"<html>private response</html>", RuntimeError, "access permissions"),
 ])
 def test_http_failures_preserve_safe_diagnostics(status, body, error_type, detail, caplog):
@@ -1849,7 +1849,7 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     assert bot.position is None
 
 
-@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "prompt"])
+@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient"])
 def test_startup_recovers_rejected_token_or_exits_safely(
     tmp_path, monkeypatch, capsys, recovery
 ):
@@ -1881,7 +1881,6 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     elif recovery == "transient":
         generate.side_effect = [paper_live.TransientAuthError("temporary"), fresh]
         profile.side_effect = [
-            ExpiredTokenError("rejected"),
             ExpiredTokenError("rejected"),
             {"dhanClientId": "client"},
         ]
@@ -1919,7 +1918,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
             paper_live.main()
         master.assert_not_called()
         client_factory.assert_not_called()
-        assert generate.call_count == 1
+        assert generate.call_count == (0 if recovery == "missing_totp" else 1)
     else:
         paper_live.main()
         assert generate.call_count == (2 if recovery in {"transient", "prompt"} else 1)
@@ -1999,7 +1998,7 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
-    source = Path(__file__).parents[1] / "run_trader.bat"
+    source = Path(__file__).parents[1] / "run_trader_BANknifty.bat"
     shutil.copyfile(source, tmp_path / "run_trader.bat")
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
@@ -2042,7 +2041,7 @@ def test_status_batch_detects_only_its_workspace_runner(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 @pytest.mark.parametrize(("confirmation", "expected"), [("RESTART", True), ("no", False)])
 def test_batch_restart_requires_confirmation(tmp_path, confirmation, expected):
-    shutil.copyfile(Path(__file__).parents[1] / "run_trader.bat", tmp_path / "run_trader.bat")
+    shutil.copyfile(Path(__file__).parents[1] / "run_trader_BANknifty.bat", tmp_path / "run_trader.bat")
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
     )

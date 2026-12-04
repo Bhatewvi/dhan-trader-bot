@@ -476,7 +476,9 @@ The authentication module supports:
 - TOTP access-token generation through `POST /app/generateAccessToken` with
   Dhan's required query parameters. These include credentials and must not be logged.
 - Profile verification through `GET /v2/profile`.
-- Single-flight renewal locking.
+- Process-wide single-flight token caching and login/renewal locking.
+- A monotonic minimum 65-second gap between token-generation/renewal attempts,
+  including failed attempts; fast data retries never bypass this cooldown.
 - Atomic `.dhan_token.json` persistence.
 - Optional atomic `DHAN_ACCESS_TOKEN` update in `.env`.
 
@@ -490,13 +492,25 @@ feed validation, or order-guard validation.
 If Dhan rejects the token at `paper_live.py` startup, the paper runner
 automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
 either `DHAN_TOTP_SECRET` or a current `DHAN_TOTP_CODE` are configured. Network,
-rate-limit, and server failures use the existing startup retry window. When
-running from the batch launcher, missing or rejected credentials trigger hidden
-PIN and current-TOTP prompts in the same console (up to three attempts). A
-successful login is saved and the paper session continues without restarting.
-Non-interactive runs never prompt and fail with login instructions if automatic
-login fails. A genuinely expired token needs a fresh login; `--renew` cannot
+rate-limit, and server failures use the existing startup retry window.
+The paper runner never prompts for PIN/TOTP, including from the batch launcher.
+A successful login is saved and the paper session continues without restarting.
+Missing or rejected login credentials produce safe operator instructions.
+A genuinely expired token needs a fresh login; `--renew` cannot
 revive it. This recovery never places orders.
+
+During a paper session, HTTP 401, HTTP 400/403 with `DH-901`, or confirmed
+invalid/expired-token `DH-906` responses trigger at most one controlled recovery
+and retry with a different token. Other parameter/subscription errors remain
+errors. The rejected token is never sent again. If recovery is unavailable,
+polling pauses with one notice:
+`Access token expired/rejected - update DHAN_ACCESS_TOKEN in .env or wait for 65s auto-login cooldown`.
+Recovery first reuses memory/disk credentials or a manually updated local
+`.env`; automated generation shares the 65-second startup/renewal cooldown.
+The lock and cooldown are per process, not shared across independent bots.
+Market-feed POST requests use the SDK's `access-token`, `client-id`, and
+`Content-Type: application/json` headers with JSON instrument payloads.
+Missing prices never fabricate a closed paper position or authorize real orders.
 
 For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 `DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt
