@@ -24,6 +24,7 @@ from auth import (
     AuthError,
     ExpiredTokenError,
     TransientAuthError,
+    load_credentials,
     recover_access_token,
     redact_sensitive,
     verify_profile,
@@ -49,6 +50,7 @@ from config import (
     PAPER_LIVE_TRAILING_STEP_POINTS,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
+    SLIPPAGE_BUFFER,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
     TRADING_END_TIME,
@@ -336,6 +338,10 @@ class DhanRateLimitError(DhanTransientDataError):
     pass
 
 
+class DhanDataAuthError(RuntimeError):
+    pass
+
+
 class PaperMarketDataHTTP(DhanHTTP):
     def _parse_response(self, response):
         # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
@@ -362,10 +368,14 @@ def response_data(response):
     if not isinstance(response, dict) or response.get("status") != "success":
         status = response.get("http_status") if isinstance(response, dict) else None
         code = None
+        token_message = ""
         if isinstance(response, dict) and isinstance(response.get("remarks"), dict):
             candidate = response["remarks"].get("error_code")
             if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,30}", candidate):
                 code = candidate.upper()
+            candidate = response["remarks"].get("error_message")
+            if isinstance(candidate, str):
+                token_message = " ".join(candidate.lower().split()).rstrip(".")
         message = "Dhan market data request failed"
         if isinstance(status, int):
             message += f" (HTTP {status})"
@@ -373,7 +383,13 @@ def response_data(response):
             message += f" ({code})"
         if status == 429 or code == "RL001":
             raise DhanRateLimitError(message)
-        if status in (401, 403):
+        if status == 401 or (code == "DH-906" and token_message in {
+            "invalid token", "invalid access token", "token expired",
+            "token is expired", "token has expired", "access token expired",
+            "token is not active",
+        }):
+            raise DhanDataAuthError(message + "; Dhan rejected the market-data token")
+        if status == 403:
             raise RuntimeError(
                 message + "; check Dhan token validity and market-data access permissions"
             )
@@ -635,6 +651,7 @@ class PaperLive:
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
+        self._auth_retry_after = 0.0
         self._expiries = None
         self.master = master
         self.future = future
@@ -726,7 +743,9 @@ class PaperLive:
     def request_data(self, kind, method, *args, **kwargs):
         intervals = {"data": 0.25, "chain": 3.1, "quote": 1.1}
         kinds = ("data", "chain") if kind == "chain" else (kind,)
-        for attempt in range(3):
+        attempt = 0
+        auth_recovered = False
+        while True:
             now = time.monotonic()
             wait = max(
                 (self._request_times.get(key, float("-inf")) + intervals[key] - now)
@@ -739,14 +758,48 @@ class PaperLive:
                 self._request_times[key] = now
             try:
                 return response_data(method(*args, **kwargs))
+            except DhanDataAuthError as error:
+                if auth_recovered:
+                    raise DhanDataAuthError(
+                        f"{kind} request: {error}; token recovery did not restore data access"
+                    ) from error
+                auth_recovered = True
+                try:
+                    self.recover_data_auth()
+                except (AuthError, DhanDataAuthError) as recovery_error:
+                    raise DhanDataAuthError(
+                        f"{kind} request: {error}; {redact_sensitive(recovery_error)}"
+                    ) from recovery_error
             except DhanTransientDataError as error:
                 if attempt == 2:
                     raise type(error)(f"{kind} request: {error}") from error
                 delay = 2 ** (attempt + 1)
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
+                attempt += 1
             except RuntimeError as error:
                 raise RuntimeError(f"{kind} request: {error}") from error
+
+    def recover_data_auth(self):
+        previous = self.client.dhan_http
+        credentials = load_credentials()
+        if not (
+            credentials is not None
+            and credentials.client_id == previous.client_id
+            and credentials.access_token != previous.access_token
+        ):
+            now = time.monotonic()
+            if now < self._auth_retry_after:
+                raise DhanDataAuthError(
+                    "Automatic data login is cooling down; fresh logins are limited to once per 60 seconds"
+                )
+            self._auth_retry_after = now + 60
+            credentials = recover_access_token(previous.client_id, interactive=False)
+        self.client.dhan_http = PaperMarketDataHTTP(
+            credentials.client_id, credentials.access_token,
+        )
+        previous.session.close()
+        print("Market-data token rejected; retrying with updated credentials", flush=True)
 
     def log_quote_rejection(self, error, option_side=None, strike=None):
         key = (error.context["security_id"], error.context["order_side"], error.reason)
@@ -952,6 +1005,10 @@ class PaperLive:
             self.entry_pause_notice(entry_check_now)
             return
         if self.loss_limit_reached():
+            self.guard_notice(
+                ("consecutive_loss_limit", entry_check_now.date()),
+                "Entries paused: consecutive paper-loss limit reached; open positions keep exiting normally.",
+            )
             return
         side = signal_side(indicators)
         if side is None:
@@ -1010,6 +1067,26 @@ class PaperLive:
         quantity = lot_size * NUM_LOTS
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
+        if (
+            not all(math.isfinite(value) for value in (
+                stop_points, SLIPPAGE_BUFFER, MAX_DAILY_LOSS, self.report["realized_gross_pnl"],
+            ))
+            or stop_points <= 0 or SLIPPAGE_BUFFER < 0 or MAX_DAILY_LOSS <= 0
+        ):
+            raise ValueError("Paper entry risk settings must be finite with a positive stop/budget and non-negative slippage")
+        planned_loss = (
+            Decimal(str(stop_points)) + Decimal(str(SLIPPAGE_BUFFER))
+        ) * quantity
+        remaining_budget = (
+            Decimal(str(MAX_DAILY_LOSS)) + Decimal(str(self.report["realized_gross_pnl"]))
+        )
+        if planned_loss > remaining_budget:
+            self.guard_notice(
+                ("daily_stop_risk", entry_check_now.date(), float(remaining_budget), float(planned_loss)),
+                f"Entry skipped: planned stop risk plus slippage buffer {planned_loss:.2f} "
+                f"exceeds remaining daily loss budget {remaining_budget:.2f}.",
+            )
+            return
         quote_details = {}
         _, ask, trade_time = self.quote(
             security_id, quantity, "buy", quote_details,
@@ -1029,6 +1106,9 @@ class PaperLive:
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
             "entry_controls": {
+                "planned_loss_with_buffer": float(planned_loss),
+                "remaining_daily_loss_budget": float(remaining_budget),
+                "slippage_buffer_points": SLIPPAGE_BUFFER,
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
                 "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
@@ -1230,7 +1310,8 @@ def main():
                     # quote() already logs these rejections with repeat suppression.
                     if not isinstance(error, QuoteRejection):
                         print(f"Market data unavailable: {type(error).__name__}: {error}", flush=True)
-                time.sleep(min(5, max(0, (deadline - datetime.now(IST)).total_seconds())))
+                poll_seconds = 2 if bot.position else 5
+                time.sleep(min(poll_seconds, max(0, (deadline - datetime.now(IST)).total_seconds())))
         except Exception:
             failed = True
             raise

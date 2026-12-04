@@ -45,7 +45,7 @@ def paper_clock(monkeypatch):
     (200, b"", paper_live.DhanTransientDataError, "NON_JSON_RESPONSE"),
     (200, b"[]", paper_live.DhanTransientDataError, "INVALID_RESPONSE"),
     (401, b'{"errorCode":"DH-901","errorMessage":"private token"}',
-     RuntimeError, "token validity"),
+     paper_live.DhanDataAuthError, "rejected the market-data token"),
     (403, b"<html>private response</html>", RuntimeError, "access permissions"),
 ])
 def test_http_failures_preserve_safe_diagnostics(status, body, error_type, detail, caplog):
@@ -68,6 +68,99 @@ def test_http_success_preserves_sdk_payload_shape():
     assert paper_live.response_data(transport._parse_response(response)) == {
         "data": {"NSE_FNO": {"123": {"last_price": 100}}}
     }
+
+
+@pytest.mark.parametrize(("status", "code", "message", "token_error"), [
+    (400, "DH-906", "Invalid Token", True),
+    (400, "DH-906", "Invalid access token.", True),
+    (400, "DH-906", "Incorrect order request", False),
+    (400, "DH-905", "Invalid instrument", False),
+    (401, "DH-901", "Authentication failed", True),
+    (403, "DH-902", "Data subscription required", False),
+])
+def test_token_rejections_are_distinct_from_parameter_and_permission_errors(
+    status, code, message, token_error
+):
+    transport = paper_live.PaperMarketDataHTTP("client", "token")
+    response = requests.Response()
+    response.status_code = status
+    response._content = json.dumps({
+        "errorCode": code, "errorMessage": message,
+    }).encode()
+    with pytest.raises(RuntimeError) as caught:
+        paper_live.response_data(transport._parse_response(response))
+    assert isinstance(caught.value, paper_live.DhanDataAuthError) == token_error
+    assert message not in str(caught.value)
+
+
+@pytest.mark.parametrize("use_saved_token", [False, True])
+def test_data_token_recovery_retries_bound_method_with_new_transport(
+    tmp_path, monkeypatch, use_saved_token
+):
+    from auth import DhanCredentials
+    from dhanhq import DhanContext, dhanhq
+
+    client = dhanhq(DhanContext("client", "old-token"))
+    old_transport = Mock(client_id="client", access_token="old-token")
+    old_transport.post.return_value = {
+        "status": "failure", "http_status": 400,
+        "remarks": {"error_code": "DH-906", "error_message": "Invalid Token"},
+    }
+    client.dhan_http = old_transport
+    client.place_order = Mock()
+    fresh = DhanCredentials("client", "new-token")
+    new_transport = Mock(client_id="client", access_token="new-token")
+    new_transport.post.return_value = {"status": "success", "data": historical()}
+    factory = Mock(return_value=new_transport)
+    recover = Mock(return_value=fresh)
+    monkeypatch.setattr(paper_live, "load_credentials", lambda: fresh if use_saved_token else None)
+    monkeypatch.setattr(paper_live, "recover_access_token", recover)
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", factory)
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
+    if use_saved_token:
+        bot._auth_retry_after = float("inf")
+    result = bot.request_data(
+        "data", client.intraday_minute_data, "2", "NSE_FNO", "FUTIDX",
+        "2026-11-30", "2026-12-01",
+    )
+    assert result == historical()
+    factory.assert_called_once_with("client", "new-token")
+    assert recover.call_count == (0 if use_saved_token else 1)
+    assert old_transport.post.call_args == new_transport.post.call_args
+    old_transport.session.close.assert_called_once()
+    client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("recovery_fails", [False, True])
+def test_repeated_token_rejections_do_not_loop_or_hammer_login(
+    tmp_path, monkeypatch, recovery_fails
+):
+    from auth import DhanCredentials, NonRetryableAuthError
+
+    client = Mock()
+    client.dhan_http.client_id = "client"
+    client.dhan_http.access_token = "old-token"
+    rejected = {
+        "status": "failure", "http_status": 400,
+        "remarks": {"error_code": "DH-906", "error_message": "Invalid Token"},
+    }
+    method = Mock(return_value=rejected)
+    recover = Mock(return_value=DhanCredentials("client", "new-token"))
+    if recovery_fails:
+        recover.side_effect = NonRetryableAuthError("PIN/TOTP rejected")
+    monkeypatch.setattr(paper_live, "load_credentials", lambda: None)
+    monkeypatch.setattr(paper_live, "recover_access_token", recover)
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
+    for _ in range(2):
+        with pytest.raises(paper_live.DhanDataAuthError):
+            bot.request_data("data", method)
+    recover.assert_called_once_with("client", interactive=False)
+    assert method.call_count == (2 if recovery_fails else 3)
+    client.place_order.assert_not_called()
 
 
 def test_temporary_market_data_failure_retries_but_access_failure_does_not(
@@ -721,6 +814,50 @@ def test_atr_scaled_stop_and_target_replace_fixed_points(tmp_path, monkeypatch):
     assert bot.position["target"] == pytest.approx(101 + 90)
     assert bot.position["entry_controls"]["futures_atr"] == 30.0
     assert bot.position["entry_controls"]["stop_points"] == 45.0
+
+
+@pytest.mark.parametrize(("realized", "allowed"), [(-6750.0, True), (-6750.01, False)])
+def test_new_entry_respects_remaining_daily_stop_risk_budget(
+    tmp_path, monkeypatch, realized, allowed
+):
+    monkeypatch.setattr(paper_live, "MAX_DAILY_LOSS", 10000.0)
+    monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
+    monkeypatch.setattr(paper_live, "SLIPPAGE_BUFFER", 5.0)
+    bot = make_entry_bot(tmp_path)
+    bot.master.loc[:, "SEM_LOT_UNITS"] = "65"
+    bot.report["realized_gross_pnl"] = realized
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert (bot.position is not None) == allowed
+    if allowed:
+        assert bot.position["quantity"] == 130
+        assert bot.position["entry_controls"]["planned_loss_with_buffer"] == 3250.0
+    else:
+        bot.client.quote_data.assert_not_called()
+    bot.client.place_order.assert_not_called()
+
+
+def test_stop_gap_records_actual_loss_and_never_uses_a_fabricated_stop_fill(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(paper_live, "STOP_LOSS_POINTS", 20.0)
+    bot = make_entry_bot(tmp_path)
+    bot.master.loc[:, "SEM_LOT_UNITS"] = "65"
+    bot.quote = Mock(return_value=(191.7, 191.75, NOW))
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    monkeypatch.setattr(paper_live, "MAX_DAILY_LOSS", 1.0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 2)
+    bot.report["closed_trades"] = [{"gross_pnl": -1}, {"gross_pnl": -1}]
+    bot.quote.return_value = (203.55, 203.6, NOW)
+    bot.maybe_exit()
+    assert bot.position["step_trail"]["stop_price"] is None
+    bot.quote.return_value = (167.65, 168.1, NOW)
+    bot.maybe_exit()
+    assert bot.position is None
+    trade = bot.report["closed_trades"][-1]
+    assert trade["exit_reason"] == "STOP_LOSS"
+    assert trade["exit_price"] == 167.65
+    assert trade["gross_pnl"] == -3133.0
+    bot.client.place_order.assert_not_called()
 
 
 def test_candles_supplies_previous_indicators_and_atr(tmp_path, monkeypatch):

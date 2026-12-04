@@ -198,6 +198,20 @@ owner in `recovery_history`. Previous-day unpriced positions or multiple
 same-day reports require manual reconciliation; they are never silently
 discarded.
 
+New paper entries reserve their planned stop exposure against the remaining
+daily gross-loss budget: `quantity * (stop_points + SLIPPAGE_BUFFER)` must be
+at most `MAX_DAILY_LOSS + realized_gross_pnl`. For example, 130 units with a
+20-point stop and a 5-point buffer need 3,250 of remaining budget. The buffer
+is a risk estimate, not an extra simulated charge or a guaranteed slippage cap.
+Volatility-scaled stops use their calculated stop distance. A failed budget
+check blocks the entry before requesting its quote and prints a notice; no
+position-size reduction is silently made. Entry reports record this estimate
+and the remaining budget. Open positions continue evaluating exits regardless
+of entry loss limits. The loop polls at approximately two seconds with an open
+position (five seconds when flat), subject to requests, retries and latency.
+Gaps can still cause losses beyond the stop or daily budget; recorded exits
+always use the observed executable bid, never a fabricated stop-price fill.
+
 Optional `.env` entry filters apply only to `PAPER LIVE DATA`; defaults preserve
 the existing strategy and do not affect protective exits:
 
@@ -478,6 +492,19 @@ and the paper session continues without restarting. Missing or rejected
 credentials stop startup with login instructions, rather than hanging for
 input. A genuinely expired token needs a fresh login; `--renew` cannot revive
 it. This recovery never places orders.
+
+Authentication recovery also applies to market-data requests during a paper
+session. Dhan can report a rejected token as HTTP 400 / `DH-906` with
+`Invalid Token`, despite a locally unexpired JWT. Only HTTP 401 or a recognized
+token-rejection message for `DH-906` triggers recovery; other parameter and
+subscription errors remain errors. The runner first adopts newer saved
+credentials for the same client, otherwise attempts one automatic login. It
+replaces the shared market-data transport and retries the failed request once.
+Fresh logins are limited to once per 60 seconds if access remains broken;
+newer saved credentials can still be adopted during that cooldown. No entries
+are made from missing/stale candles, and unsuccessful exit pricing never
+fabricates a closed position. Concurrent independent token generation in
+other bots may invalidate a running session's credentials.
 
 For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 `DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt
