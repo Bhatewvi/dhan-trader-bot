@@ -149,27 +149,28 @@ class PacedSession:
         retry_safe = bucket in {"quote", "chain", "data"} or (
             method.upper() in {"GET", "HEAD"} and not path.endswith("/renewtoken")
         )
-        with request_slot(url) as pacer:
-            for attempt in range(3):
-                pacer.wait()
-                try:
-                    response = self.session.request(method, url, **kwargs)
-                    response.content
-                    return response
-                except (
-                    requests.ConnectionError, requests.Timeout,
-                    requests.exceptions.ChunkedEncodingError, ConnectionResetError, ProtocolError,
-                ):
-                    self.close()
-                    self.session = self._new_session()
-                    if not retry_safe or attempt == 2:
-                        raise requests.ConnectionError(
-                            "Dhan transport unavailable; request not replayed"
-                            if not retry_safe else "Dhan transport unavailable after 3 attempts"
-                        ) from None
-                    time.sleep((0.5, 1.5)[attempt] + random.uniform(0.0, 0.1))
-                finally:
-                    pacer.record()
+        for attempt in range(3):
+            try:
+                with request_slot(url) as pacer:
+                    pacer.wait()
+                    try:
+                        response = self.session.request(method, url, **kwargs)
+                        response.content
+                        return response
+                    finally:
+                        pacer.record()
+            except (
+                requests.ConnectionError, requests.Timeout,
+                requests.exceptions.ChunkedEncodingError, ConnectionResetError, ProtocolError,
+            ):
+                self.close()
+                self.session = self._new_session()
+                if not retry_safe or attempt == 2:
+                    raise requests.ConnectionError(
+                        "Dhan transport unavailable; request not replayed"
+                        if not retry_safe else "Dhan transport unavailable after 3 attempts"
+                    ) from None
+                time.sleep((0.5, 1.5)[attempt] + random.uniform(0.0, 0.1))
 
     def get(self, url, **kwargs):
         return self.request("GET", url, **kwargs)
