@@ -259,6 +259,10 @@ PAPER_LIVE_MAX_CONSECUTIVE_LOSSES = _paper_nonnegative(
     "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", integer=True
 )
 PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
+PAPER_LIVE_MAX_SPREAD_POINTS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_POINTS")
+PAPER_LIVE_LOSS_COOLDOWN_SECONDS = _paper_nonnegative("PAPER_LIVE_LOSS_COOLDOWN_SECONDS", integer=True)
+PAPER_LIVE_EXIT_PRIORITY = _env_bool("PAPER_LIVE_EXIT_PRIORITY", False)
+PAPER_LIVE_ITM_STEPS = _paper_nonnegative("PAPER_LIVE_ITM_STEPS", integer=True)
 # Entry spread cap on expiry day (nearest listed expiry is today); 0 = use the normal cap.
 PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS")
 PAPER_LIVE_MAX_TRADES_PER_DAY = _paper_nonnegative("PAPER_LIVE_MAX_TRADES_PER_DAY", integer=True)

@@ -23,6 +23,35 @@ A high-frequency scalping bot for SENSEX options using the [DhanHQ API v2](https
 - **Paper Trading Mode** - Test strategies without risking real money
 - **Rate Limit Handling** - Spaces requests within DhanHQ v2 rate limits
 
+## Opt-in PAPER forensic controls
+
+The [configuration template](.env.example) documents these optional controls:
+
+- `PAPER_LIVE_LOSS_COOLDOWN_SECONDS=0`: any gross loss can pause all new entries
+  in this index, including other strikes; persisted trade history survives resume.
+  Separate from the existing same-contract `PAPER_LIVE_STOP_COOLDOWN_SECONDS`.
+- `PAPER_LIVE_MAX_SPREAD_POINTS=0`: entry-only absolute spread cap. Both enabled
+  point/bps caps must pass; protective sells are never spread-gated.
+- `PAPER_LIVE_EXIT_PRIORITY=false`: opt in to skip chart REST requests while
+  holding; protective quotes retain freshness/depth checks and global pacing.
+- `PAPER_LIVE_ITM_STEPS=0`: ATM baseline; positive steps move CE lower / PE higher
+  on available same-side strikes. Boundaries clamp, but the result must be ITM.
+
+Existing stops, `MAX_DAILY_LOSS`, consecutive-loss/daily-trade limits, expiry-day
+controls and entry windows remain intact. Caps apply per workspace/index, not
+account-wide. New entries record actual close/EMA9/VWAP/RSI and control settings;
+missing historical observations are not backfilled. PAPER-only candidates include
+cooldown 600/900 seconds, loss streak limit 2 and windows
+`09:25-11:30,13:30-14:20`; compare one change at a time against the unchanged
+baseline across multiple out-of-sample days, including skipped winners and
+estimated fees. ITM/spread filters are not proven profitability fixes.
+No actual `.env`, live guards or workers are changed automatically. The test
+bootstrap disables real credential loading before collection.
+
+Use BANKNIFTY's unified reporter for loss diagnoses and cross-index comparisons.
+LTT age is not HTTP latency; missing matched error timelines and broker fees are
+`UNVERIFIED`, and absent ticks/MFE/MAE remain `NOT_OBSERVED`. No profit guarantee.
+
 ## 🏗️ Architecture
 
 ```

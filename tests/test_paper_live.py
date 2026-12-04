@@ -247,6 +247,10 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_TRADES_PER_DAY", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_EXPIRY_DAY_MODE", "same")
@@ -339,6 +343,79 @@ def test_exit_requires_only_sell_side_depth_for_full_quantity():
     assert bid == 100
     with pytest.raises(ValueError, match="liquidity"):
         executable_quote(payload, "123", 60, NOW, "buy")
+
+
+def test_point_spread_cap_is_inclusive_and_never_blocks_exits(monkeypatch):
+    payload = quote(NOW, bid=100, ask=101)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 1)
+    executable_quote(payload, "123", 60, NOW, "buy")
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0.99)
+    with pytest.raises(paper_live.QuoteRejection, match="point limit") as error:
+        executable_quote(payload, "123", 60, NOW, "buy")
+    assert error.value.reason == "SPREAD_POINTS_LIMIT"
+    executable_quote(payload, "123", 60, NOW, "sell")
+
+
+def test_index_loss_cooldown_blocks_before_api_and_survives_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 600)
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.report["closed_trades"] = [{
+        "security_id": "other-strike", "gross_pnl": -5, "exit_reason": "MAX_HOLD",
+        "exit_time": (NOW - timedelta(seconds=599)).isoformat(),
+    }]
+    bot.persist()
+    resumed = PaperLive(bot.client, bot.master, "2", bot.report_path, json.loads(bot.report_path.read_text()))
+    assert resumed.loss_cooling_down(NOW)
+    resumed.maybe_enter(LONG_SIGNAL, NOW)
+    bot.client.expiry_list.assert_not_called()
+    bot.client.option_chain.assert_not_called()
+    assert not resumed.loss_cooling_down(NOW + timedelta(seconds=1))
+    resumed.report["closed_trades"][0]["exit_time"] = (NOW + timedelta(seconds=1)).isoformat()
+    with pytest.raises(ValueError, match="loss exit time"):
+        resumed.loss_cooling_down(NOW)
+
+
+def test_exit_priority_avoids_chart_calls_but_preserves_stops(step_trail_bot, monkeypatch):
+    bot = step_trail_bot
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0.01)
+    bot.client.intraday_minute_data.reset_mock()
+    bot.candles(NOW)
+    bot.client.intraday_minute_data.assert_not_called()
+    set_exit_bid(bot, -paper_live.STOP_LOSS_POINTS - 1)
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "STOP_LOSS"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_optin_itm_entry_uses_chain_and_records_indicators(tmp_path, monkeypatch, available):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 1)
+    bot = make_entry_bot(tmp_path)
+    if available:
+        bot.master.loc[0, "SEM_STRIKE_PRICE"] = "63900"
+        bot.client.option_chain.return_value["data"]["data"]["oc"] = {
+            "63900": {"ce": {"security_id": 123}},
+            "64000": {"ce": {"security_id": 456}},
+        }
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    if available:
+        assert bot.position["strike"] == 63900
+        assert bot.position["security_id"] == "123"
+        assert bot.position["strike_selection"]["itm_steps"] == 1
+        assert bot.position["entry_indicators"] == LONG_SIGNAL
+    else:
+        assert bot.position is None
+        bot.client.quote_data.assert_not_called()
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(("side", "expected"), [("ce", "90"), ("pe", "110")])
+def test_itm_selector_moves_in_correct_direction(side, expected):
+    chain = {str(strike): {"ce": {"security_id": strike}, "pe": {"security_id": strike}}
+             for strike in (90, 100, 110)}
+    assert paper_live.select_option_strike(chain, 100, side, 0) == "100"
+    assert paper_live.select_option_strike(chain, 100, side, 1) == expected
 
 
 def test_spread_filter_applies_to_entries_not_protective_exits(monkeypatch):
@@ -488,6 +565,8 @@ def test_quote_rejection_logs_are_throttled_but_each_quote_still_rejected(
     ("PAPER_LIVE_STOP_COOLDOWN_SECONDS", "-1", True),
     ("PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", "1.5", True),
     ("PAPER_LIVE_MAX_SPREAD_BPS", "nan", False),
+    ("PAPER_LIVE_MAX_SPREAD_POINTS", "-1", False),
+    ("PAPER_LIVE_LOSS_COOLDOWN_SECONDS", "1.5", True),
 ])
 def test_new_numeric_settings_reject_invalid_values(monkeypatch, name, value, integer):
     monkeypatch.setenv(name, value)
