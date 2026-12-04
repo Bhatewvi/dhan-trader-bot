@@ -7,7 +7,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -1181,7 +1180,7 @@ def main():
                 except ExpiredTokenError:
                     print("Dhan rejected the saved token; re-authenticating with PIN/TOTP", flush=True)
                     credentials = recover_access_token(
-                        context.get_client_id(), interactive=sys.stdin.isatty(),
+                        context.get_client_id(), interactive=False,
                     )
                     context = DhanContext(credentials.client_id, credentials.access_token)
                     profile = verify_profile(context.get_client_id(), context.get_access_token())

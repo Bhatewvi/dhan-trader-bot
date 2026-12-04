@@ -471,13 +471,13 @@ feed validation, or order-guard validation.
 If Dhan rejects the token at `paper_live.py` startup, the paper runner
 automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
 either `DHAN_TOTP_SECRET` or a current `DHAN_TOTP_CODE` are configured. Network,
-rate-limit, and server failures use the existing startup retry window. When
-running from the batch launcher, missing or rejected credentials trigger hidden
-PIN and current-TOTP prompts in the same console (up to three attempts). A
-successful login is saved and the paper session continues without restarting.
-Non-interactive runs never prompt and fail with login instructions if automatic
-login fails. A genuinely expired token needs a fresh login; `--renew` cannot
-revive it. This recovery never places orders.
+rate-limit, and server failures use the existing startup retry window. The
+NIFTY paper runner always uses automatic login, including from the batch
+launcher; it never pauses for a PIN or TOTP prompt. A successful login is saved
+and the paper session continues without restarting. Missing or rejected
+credentials stop startup with login instructions, rather than hanging for
+input. A genuinely expired token needs a fresh login; `--renew` cannot revive
+it. This recovery never places orders.
 
 For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 `DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt

@@ -1721,7 +1721,9 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     assert bot.position is None
 
 
-@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "prompt"])
+@pytest.mark.parametrize(
+    "recovery", ["success", "missing_totp", "rejected", "transient", "terminal_rejected"]
+)
 def test_startup_recovers_rejected_token_or_exits_safely(
     tmp_path, monkeypatch, capsys, recovery
 ):
@@ -1746,9 +1748,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     generate = Mock(return_value=fresh)
     if recovery == "missing_totp":
         generate.side_effect = auth.NonRetryableAuthError("PIN required")
-    elif recovery == "prompt":
-        generate.side_effect = [auth.NonRetryableAuthError("invalid TOTP"), fresh]
-    elif recovery == "rejected":
+    elif recovery in {"rejected", "terminal_rejected"}:
         generate.side_effect = ExpiredTokenError("fresh token rejected")
     elif recovery == "transient":
         generate.side_effect = [paper_live.TransientAuthError("temporary"), fresh]
@@ -1773,8 +1773,8 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
     monkeypatch.setattr(paper_live, "verify_profile", profile)
     monkeypatch.setattr(auth, "generate_fresh_token", generate)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: recovery == "prompt")
-    prompts = Mock(side_effect=["123456", "654321"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: recovery == "terminal_rejected")
+    prompts = Mock(side_effect=AssertionError("Paper startup must not prompt for credentials"))
     monkeypatch.setattr(auth.getpass, "getpass", prompts)
     monkeypatch.setattr(paper_live, "load_master", master)
     monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
@@ -1786,7 +1786,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
 
-    if recovery in {"missing_totp", "rejected"}:
+    if recovery in {"missing_totp", "rejected", "terminal_rejected"}:
         with pytest.raises(SystemExit, match=r"python auth.py --totp"):
             paper_live.main()
         master.assert_not_called()
@@ -1794,11 +1794,8 @@ def test_startup_recovers_rejected_token_or_exits_safely(
         assert generate.call_count == 1
     else:
         paper_live.main()
-        assert generate.call_count == (2 if recovery in {"transient", "prompt"} else 1)
-        assert generate.call_args.kwargs == (
-            {"client_id": "client", "pin": "123456", "totp_code": "654321"}
-            if recovery == "prompt" else {"client_id": "client"}
-        )
+        assert generate.call_count == (2 if recovery == "transient" else 1)
+        assert generate.call_args.kwargs == {"client_id": "client"}
         used_context = client_factory.call_args.args[0]
         assert used_context.get_client_id() == "client"
         assert used_context.get_access_token() == "fresh-token"
@@ -1807,7 +1804,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     output = capsys.readouterr().out
     assert "old-token" not in output
     assert "fresh-token" not in output
-    assert prompts.call_count == (2 if recovery == "prompt" else 0)
+    prompts.assert_not_called()
 
 
 def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypatch):
