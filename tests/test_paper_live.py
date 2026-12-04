@@ -1493,6 +1493,83 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     assert bot.position is None
 
 
+@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient"])
+def test_startup_recovers_rejected_token_or_exits_safely(
+    tmp_path, monkeypatch, capsys, recovery
+):
+    from auth import DhanCredentials, ExpiredTokenError
+
+    clock = [NOW]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "old-token"
+    profile = Mock(side_effect=[
+        ExpiredTokenError("rejected"),
+        {"dhanClientId": "client"},
+    ])
+    fresh = DhanCredentials("client", "fresh-token")
+    generate = Mock(return_value=fresh)
+    if recovery == "rejected":
+        generate.side_effect = ExpiredTokenError("fresh token rejected")
+    elif recovery == "transient":
+        generate.side_effect = [paper_live.TransientAuthError("temporary"), fresh]
+        profile.side_effect = [
+            ExpiredTokenError("rejected"),
+            ExpiredTokenError("rejected"),
+            {"dhanClientId": "client"},
+        ]
+    bot = Mock(position=None, report={})
+    client_factory = Mock()
+    master = Mock(return_value=None)
+
+    def sleep(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    monkeypatch.setenv("DHAN_PIN", "" if recovery == "missing_totp" else "123456")
+    monkeypatch.setenv("DHAN_TOTP_CODE", "")
+    monkeypatch.setenv("DHAN_TOTP_SECRET", "test-secret")
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "verify_profile", profile)
+    monkeypatch.setattr(paper_live, "generate_fresh_token", generate)
+    monkeypatch.setattr(paper_live, "load_master", master)
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "resolve_index_security_id", lambda *_: "51")
+    monkeypatch.setattr(paper_live, "dhanhq", client_factory)
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", Mock(return_value=bot))
+    monkeypatch.setattr(paper_live.time, "sleep", sleep)
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
+
+    if recovery in {"missing_totp", "rejected"}:
+        with pytest.raises(SystemExit, match=r"python auth.py --totp"):
+            paper_live.main()
+        master.assert_not_called()
+        client_factory.assert_not_called()
+        assert generate.call_count == (0 if recovery == "missing_totp" else 1)
+    else:
+        paper_live.main()
+        assert generate.call_count == (2 if recovery == "transient" else 1)
+        assert generate.call_args.kwargs == {"client_id": "client"}
+        used_context = client_factory.call_args.args[0]
+        assert used_context.get_client_id() == "client"
+        assert used_context.get_access_token() == "fresh-token"
+        assert profile.call_args.args == ("client", "fresh-token")
+        bot.client.place_order.assert_not_called()
+    output = capsys.readouterr().out
+    assert "old-token" not in output
+    assert "fresh-token" not in output
+
+
 def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypatch):
     clock = [NOW.replace(hour=9, minute=14, second=55)]
     calls = []

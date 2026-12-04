@@ -493,6 +493,15 @@ live mode guards pass.
 Live token operations do not change `TRADING_MODE`, live order authorization,
 feed validation, or order-guard validation.
 
+If Dhan rejects the token at `paper_live.py` startup, the paper runner
+automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
+either `DHAN_TOTP_SECRET` or a current `DHAN_TOTP_CODE` are configured. Network,
+rate-limit, and server failures use the existing startup retry window. Missing
+or rejected login credentials stop startup with instructions instead of a
+traceback: run `python auth.py --totp` (or `python auth.py` for OAuth) in this
+SENSEX project, then restart the paper runner. A genuinely expired token needs
+a fresh login; `--renew` cannot revive it. This recovery never places orders.
+
 `LIVE_FEED_VALIDATED` and `LIVE_ORDER_GUARD_VALIDATED` must represent real operator
 verification, not placeholders. Live LTT decoding, volume semantics, Dhan Scrip Master
 IDs, WebSocket behavior, reconnect behavior, and queue-overflow behavior remain
