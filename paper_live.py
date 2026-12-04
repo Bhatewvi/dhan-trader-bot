@@ -46,6 +46,10 @@ from config import (
     PAPER_LIVE_ENTRY_START_TIME,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_MAX_SPREAD_POINTS,
+    PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
+    PAPER_LIVE_EXIT_PRIORITY,
+    PAPER_LIVE_ITM_STEPS,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
@@ -511,6 +515,7 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
         "spread_points": spread_points,
         "spread_bps": spread_bps,
         "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+        "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
     }
 
 
@@ -587,12 +592,43 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
             f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
             quote_rejection_context(item, security_id, side, now, trade_time),
         )
+    if (side == "buy" and PAPER_LIVE_MAX_SPREAD_POINTS
+            and Decimal(str(best_ask)) - Decimal(str(best_bid)) > Decimal(str(PAPER_LIVE_MAX_SPREAD_POINTS))):
+        raise QuoteRejection(
+            "SPREAD_POINTS_LIMIT", "Option entry spread exceeds configured point limit",
+            quote_rejection_context(item, security_id, side, now, trade_time),
+        )
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
             "best_ask": best_ask, "spread_bps": spread_bps,
         })
     return bid, ask, trade_time
+
+
+def select_option_strike(contracts, spot, side, itm_steps):
+    """Walk available same-side strikes from ATM, preserving ATM tie ordering."""
+    if side not in ("ce", "pe") or not isinstance(itm_steps, int) or itm_steps < 0:
+        raise ValueError("Invalid option side or ITM steps")
+    valid = {}
+    for key, sides in contracts.items():
+        strike = float(key)
+        if not math.isfinite(strike) or strike <= 0:
+            raise ValueError("Invalid option chain strike")
+        contract = sides.get(side) if isinstance(sides, dict) else None
+        if isinstance(contract, dict) and contract.get("security_id") not in (None, "", 0, "0"):
+            valid[key] = strike
+    if not valid:
+        raise ValueError("No available contracts for the requested option side")
+    atm = min(valid, key=lambda key: abs(valid[key] - spot))
+    strikes = sorted(valid, key=valid.get)
+    offset = -itm_steps if side == "ce" else itm_steps
+    selected = strikes[max(0, min(len(strikes) - 1, strikes.index(atm) + offset))]
+    if itm_steps and not (
+        valid[selected] < spot if side == "ce" else valid[selected] > spot
+    ):
+        raise ValueError("No ITM strike available in the requested direction")
+    return selected
 
 
 def signal_side(indicators):
@@ -993,6 +1029,20 @@ class PaperLive:
                 return True
         return False
 
+    def loss_cooling_down(self, now):
+        if not PAPER_LIVE_LOSS_COOLDOWN_SECONDS:
+            return False
+        for trade in reversed(self.report["closed_trades"]):
+            pnl = trade["gross_pnl"]
+            if not isinstance(pnl, (int, float)) or not math.isfinite(pnl):
+                raise ValueError("Invalid gross P&L in paper trade history")
+            if pnl < 0:
+                exited = datetime.fromisoformat(trade["exit_time"])
+                if exited.tzinfo is None or exited > now:
+                    raise ValueError("Invalid loss exit time in paper trade history")
+                return (now - exited).total_seconds() < PAPER_LIVE_LOSS_COOLDOWN_SECONDS
+        return False
+
     def contract_cooling_down(self, security_id, now):
         if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
             return False
@@ -1014,10 +1064,10 @@ class PaperLive:
         if not self.entry_window_open(entry_check_now):
             self.entry_pause_notice(entry_check_now)
             return
-        if self.loss_limit_reached():
+        if self.loss_limit_reached() or self.loss_cooling_down(entry_check_now):
             self.guard_notice(
                 ("consecutive_loss_limit", entry_check_now.date()),
-                "Entries paused: consecutive paper-loss limit reached; open positions keep exiting normally.",
+                "Entries paused: paper-loss limit or cooldown active; open positions keep exiting normally.",
             )
             return
         side = signal_side(indicators)
@@ -1058,7 +1108,14 @@ class PaperLive:
         spot = float(chain["last_price"])
         if not math.isfinite(spot) or spot <= 0:
             raise ValueError("Invalid index price in option chain")
-        strike = min(chain["oc"], key=lambda value: abs(float(value) - spot))
+        selection = {"itm_steps": PAPER_LIVE_ITM_STEPS, "spot_reference": spot}
+        try:
+            strike = select_option_strike(chain["oc"], spot, side, PAPER_LIVE_ITM_STEPS)
+        except ValueError as error:
+            logger.warning("PAPER_OPTION_REJECTED %s", json.dumps({
+                **selection, "option_side": side.upper(), "expiry": expiry, "reason": str(error),
+            }, separators=(",", ":"), allow_nan=False))
+            return
         contract = chain["oc"][strike][side]
         if not isinstance(contract, dict) or contract.get("security_id") is None:
             raise ValueError("Selected option contract has no security ID")
@@ -1115,6 +1172,8 @@ class PaperLive:
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
+            "entry_indicators": {key: float(indicators[key]) for key in ("close", "ema_9", "vwap", "rsi")},
+            "strike_selection": selection,
             "entry_controls": {
                 "planned_loss_with_buffer": float(planned_loss),
                 "remaining_daily_loss_budget": float(remaining_budget),
@@ -1122,6 +1181,9 @@ class PaperLive:
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
                 "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+                "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
+                "loss_cooldown_seconds": PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
+                "exit_priority": PAPER_LIVE_EXIT_PRIORITY,
                 "entry_start_time": (
                     PAPER_LIVE_ENTRY_START_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_START_TIME is not None else None
@@ -1201,6 +1263,8 @@ class PaperLive:
         print(f"PAPER exit: {reason}, bid {bid:.2f}, gross P&L {pnl:+.2f}", flush=True)
 
     def candles(self, now):
+        if PAPER_LIVE_EXIT_PRIORITY and self.position:
+            return
         today = now.date()
         data = self.request_data("data", self.client.intraday_minute_data,
             self.future, "NSE_FNO", "FUTIDX", today.isoformat(),

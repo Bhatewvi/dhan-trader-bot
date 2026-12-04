@@ -86,6 +86,9 @@ def test_order_manager_retries_explicit_rl001_with_backoff(monkeypatch):
     import order_manager
     from models import TradeStats
 
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 12, 3, 10, tzinfo=order_manager.IST)
+    monkeypatch.setattr(order_manager, "datetime", clock)
     manager = OrderManager.__new__(OrderManager)
     manager.paper_trading = False
     manager._order_throttle = Throttle(MAX_ORDERS_PER_SECOND, 1.0)
