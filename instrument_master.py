@@ -6,13 +6,16 @@ from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 import requests
+from dhan_rate_limiter import paced_call
 
 
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 
 
 def load_instrument_master():
-    response = requests.get(MASTER_URL, timeout=30, allow_redirects=False)
+    response = paced_call(
+        MASTER_URL, requests.get, MASTER_URL, timeout=30, allow_redirects=False,
+    )
     response.raise_for_status()
     if response.is_redirect:
         raise RuntimeError("Instrument master redirected; refusing unexpected endpoint")

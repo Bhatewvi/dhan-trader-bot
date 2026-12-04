@@ -460,6 +460,39 @@ WS_SUBSCRIPTION_MODE=LIVE
 
 and a valid `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN`.
 
+### Shared Dhan REST request gate
+
+All three projects use the same `dhan_rate_limiter.py` protocol. By default,
+`%USERPROFILE%\.dhan_trader_bot` contains `dhan_api.lock` and
+`dhan_rate_state.json`. Optional `DHAN_SHARED_LOCK_DIR=` in `.env.example` is
+blank by default; an override must be the same absolute directory for every bot
+under the same Windows user. No credentials or account IDs are stored there.
+
+An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers pacing,
+the complete HTTP request/response, and retries. Atomic shared timestamps enforce
+at least 1.15s for all `marketfeed/*`, 3.15s for `optionchain*` (including expiry
+lists), 0.25s for `charts/*`, and 0.15s for `orders*`. Other REST calls use 0.15s.
+Intervals are conservatively measured from completion; slow responses cannot
+shorten spacing. Corrupt/unwritable state blocks requests instead of disabling
+the gate. Monotonic time is used, with epoch fallback after a clock reset.
+
+SDK clients, paper-data transports, authentication REST, and instrument-master
+downloads share the gate. WebSocket traffic is not REST and is unchanged.
+Read-only SDK requests recover connection resets/10054, connection errors,
+protocol errors and timeouts by closing the old session and creating a fresh
+one, with at most two retries and 0.5s/1.5s backoff plus up to 0.1s jitter.
+Each retry is paced under the same lock. Adapter retries and API redirects are
+disabled. HTTP 400/auth errors are not transport retries; existing controlled
+token recovery and the 65-second login cooldown remain in effect. HTTP 429/5xx
+retain their existing bounded application backoff through the shared gate.
+
+Order writes and token-generation/renewal are never automatically replayed after
+an ambiguous connection failure: reconciliation or controlled login is required.
+PAPER mode, simulated fills, and all LIVE guards remain unchanged. Existing
+workers must load this code before they participate; no workers are restarted
+automatically. Live broker recovery and account-wide performance remain
+`UNVERIFIED` until observed with paper-only live data.
+
 ### Token lifecycle
 
 The authentication module supports:
