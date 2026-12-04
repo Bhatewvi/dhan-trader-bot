@@ -8,6 +8,20 @@ LOG_FILE environment variable still wins.
 
 import os
 import tempfile
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_auth_cache(monkeypatch, tmp_path):
+    import auth
+
+    monkeypatch.setattr(auth, "TOKEN_FILE", tmp_path / ".dhan_token.json")
+    monkeypatch.setattr(auth, "_ACTIVE_CREDENTIALS", None)
+    monkeypatch.setattr(auth, "_LAST_AUTO_LOGIN_ATTEMPT", None)
+    monkeypatch.setattr(auth, "_REJECTED_TOKENS", set())
+    for name in ("DHAN_ACCESS_TOKEN", "DHAN_CLIENT_ID", "DHAN_PIN", "DHAN_TOTP_CODE", "DHAN_TOTP_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DHAN_PERSIST_TOKEN_TO_ENV", "false")
 
 os.environ.setdefault(
     "LOG_FILE", os.path.join(tempfile.gettempdir(), "dhan_trader_bot_test.log")

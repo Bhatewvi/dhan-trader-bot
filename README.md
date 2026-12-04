@@ -432,9 +432,10 @@ the runner does not substitute mock prices or relax execution checks.
 For DH-906, Dhan's message can have different meanings. For a confirmed invalid
 market-data token during a session, the runner attempts non-interactive PIN/TOTP
 login, verifies the profile, and resumes with the refreshed data client without
-closing an open paper position. It does not repeatedly generate tokens: another
-rejection within 60 seconds or failed recovery stops the session and preserves
-any open position as unpriced for recovery. Other DH-906 failures stop with a
+closing an open paper position. Failed recovery pauses polling without resending
+the rejected token; one safe operator notice is printed. Automated attempts are
+at least 65 seconds apart, including failed attempts and startup.
+Unpriced open positions remain preserved for recovery. Other DH-906 failures stop with a
 safe reason; check the Data API subscription, exchange segment and requested
 instrument with Dhan. No mock prices or real orders are used.
 
@@ -491,7 +492,9 @@ The authentication module supports:
 - TOTP access-token generation through `POST /app/generateAccessToken` with
   Dhan's required query parameters. These include credentials and must not be logged.
 - Profile verification through `GET /v2/profile`.
-- Single-flight renewal locking.
+- Process-wide single-flight token caching and login/renewal locking.
+- A monotonic minimum 65-second gap between token-generation/renewal attempts,
+  including failed attempts; fast data retries never bypass this cooldown.
 - Atomic `.dhan_token.json` persistence.
 - Optional atomic `DHAN_ACCESS_TOKEN` update in `.env`.
 
@@ -505,16 +508,25 @@ feed validation, or order-guard validation.
 If Dhan rejects the token at `paper_live.py` startup, the paper runner
 automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
 either `DHAN_TOTP_SECRET` or a current `DHAN_TOTP_CODE` are configured. Network,
-rate-limit, and server failures use the existing startup retry window. When
-running from the batch launcher, missing or rejected credentials trigger hidden
-PIN and current-TOTP prompts in the same console (up to three attempts). A
-successful login is saved and the paper session continues without restarting.
-Non-interactive runs never prompt and fail with login instructions if automatic
-login fails. A genuinely expired token needs a fresh login; `--renew` cannot
+rate-limit, and server failures use the existing startup retry window.
+The paper runner never prompts for PIN/TOTP, including from the batch launcher.
+A successful login is saved and the paper session continues without restarting.
+Missing or rejected login credentials produce safe operator instructions.
+A genuinely expired token needs a fresh login; `--renew` cannot
 revive it. This recovery never places orders.
 Profile responses reporting an invalid or expired token, including HTTP 400,
 also trigger this recovery. Other profile failures show a safe HTTP status and
 recognized error code; they do not bypass verification or expose response bodies.
+
+During a paper session, HTTP 401, HTTP 400/403 with `DH-901`, or confirmed
+invalid/expired-token `DH-906` responses trigger at most one controlled recovery
+and retry with a different token. If recovery is unavailable, polling pauses:
+`Access token expired/rejected - update DHAN_ACCESS_TOKEN in .env or wait for 65s auto-login cooldown`.
+Recovery first reuses memory/disk credentials or a manually updated local
+`.env`; automated generation shares the 65-second startup/renewal cooldown.
+The lock and cooldown are per process, not shared across independent bots.
+Market-feed POST requests use the SDK's `access-token`, `client-id`, and
+`Content-Type: application/json` headers with JSON instrument payloads.
 
 For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 `DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt

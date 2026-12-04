@@ -47,7 +47,7 @@ def paper_clock(monkeypatch):
     (503, b'{"errorCode":"DH-906","errorMessage":"Invalid Token"}',
      paper_live.DhanTransientDataError, "HTTP 503"),
     (401, b'{"errorCode":"DH-901","errorMessage":"private token"}',
-     RuntimeError, "token validity"),
+     paper_live.DhanDataAuthError, "rejected the market-data token"),
     (403, b"<html>private response</html>", RuntimeError, "access permissions"),
 ])
 def test_http_failures_preserve_safe_diagnostics(status, body, error_type, detail, caplog):
@@ -73,7 +73,7 @@ def test_http_success_preserves_sdk_payload_shape():
 
 
 @pytest.mark.parametrize(("broker_message", "detail"), [
-    ("Invalid Token", "invalid token"),
+    ("Invalid Token", "65s"),
     ("Exchange Segment Not Activated, Not able to proceed", "segment"),
     ("private token details", "contact Dhan"),
 ])
@@ -92,8 +92,7 @@ def test_dh906_reports_safe_reason_and_is_not_retried(
 
     with pytest.raises(paper_live.DhanRejectedDataError, match=detail) as caught:
         bot.request_data("data", method)
-    assert "DH-906" in str(caught.value)
-    assert isinstance(caught.value, paper_live.DhanInvalidTokenDataError) == (
+    assert isinstance(caught.value, paper_live.DhanDataAuthError) == (
         broker_message == "Invalid Token"
     )
     assert "private token details" not in str(caught.value)
@@ -107,7 +106,7 @@ def test_invalid_token_propagates_through_intraday_candles(tmp_path):
         "remarks": {"error_code": "DH-906", "error_message": "Invalid Token"},
     }
     bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
-    with pytest.raises(paper_live.DhanInvalidTokenDataError, match="intraday candles"):
+    with pytest.raises(paper_live.DhanDataAuthError, match="intraday candles"):
         bot.candles(NOW)
 
 
@@ -146,9 +145,8 @@ def test_main_stops_on_dh906_and_preserves_unpriced_position(
 
 
 @pytest.mark.parametrize("source", ["candles", "quote"])
-@pytest.mark.parametrize("recovery", ["success", "rejected", "repeat", "profile_mismatch"])
-def test_main_recovers_invalid_market_token_without_forcing_position_exit(
-    tmp_path, monkeypatch, source, recovery
+def test_main_does_not_run_a_separate_market_token_login_loop(
+    tmp_path, monkeypatch, source
 ):
     from auth import DhanCredentials, NonRetryableAuthError
 
@@ -175,14 +173,12 @@ def test_main_recovers_invalid_market_token_without_forcing_position_exit(
 
     def market_call(*args):
         calls.append((source, client.dhan_http))
-        if len(calls) == 1 or recovery == "repeat":
+        if len(calls) == 1:
             paper_live.response_data(invalid)
         clock[0] = NOW + timedelta(minutes=1)
 
     getattr(bot, "candles" if source == "candles" else "maybe_exit").side_effect = market_call
     recover = Mock(return_value=DhanCredentials("client", "fresh-token"))
-    if recovery == "rejected":
-        recover.side_effect = NonRetryableAuthError("credentials rejected")
     transports = []
 
     def make_transport(client_id, token):
@@ -197,7 +193,7 @@ def test_main_recovers_invalid_market_token_without_forcing_position_exit(
     monkeypatch.setattr(paper_live, "recover_access_token", recover)
     profile = Mock(side_effect=[
         {"dhanClientId": "client"},
-        {"dhanClientId": "other" if recovery == "profile_mismatch" else "client"},
+        {"dhanClientId": "client"},
     ])
     monkeypatch.setattr(paper_live, "verify_profile", profile)
     monkeypatch.setattr(paper_live, "load_master", lambda: None)
@@ -210,21 +206,10 @@ def test_main_recovers_invalid_market_token_without_forcing_position_exit(
     monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
 
-    if recovery == "success":
-        paper_live.main()
-        assert calls[0][1] is transports[0][2]
-        assert calls[1][1] is transports[1][2]
-        assert transports[1][:2] == ("client", "fresh-token")
-        profile.assert_any_call("client", "fresh-token")
-        assert bot.maybe_exit.call_args_list[0].args == ()
-    else:
-        with pytest.raises(SystemExit, match="token"):
-            paper_live.main()
-        assert bot.report["status"] == "OPEN_POSITION_UNPRICED"
-        assert all(call.args != ("SESSION_END",) for call in bot.maybe_exit.call_args_list)
-        if recovery != "repeat":
-            assert len(transports) == 1
-    recover.assert_called_once_with("client", interactive=False)
+    paper_live.main()
+    assert len(transports) == 1
+    assert bot.report["status"] == "OPEN_POSITION_UNPRICED"
+    recover.assert_not_called()
     client.place_order.assert_not_called()
 
 
@@ -1651,7 +1636,7 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     assert bot.position is None
 
 
-@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "prompt", "http400"])
+@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "http400"])
 def test_startup_recovers_rejected_token_or_exits_safely(
     tmp_path, monkeypatch, capsys, recovery
 ):
@@ -1690,7 +1675,6 @@ def test_startup_recovers_rejected_token_or_exits_safely(
         generate.side_effect = [paper_live.TransientAuthError("temporary"), fresh]
         profile.side_effect = [
             ExpiredTokenError("rejected"),
-            ExpiredTokenError("rejected"),
             {"dhanClientId": "client"},
         ]
     bot = Mock(position=None, report={})
@@ -1727,7 +1711,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
             paper_live.main()
         master.assert_not_called()
         client_factory.assert_not_called()
-        assert generate.call_count == 1
+        assert generate.call_count == (0 if recovery == "missing_totp" else 1)
     else:
         paper_live.main()
         assert generate.call_count == (2 if recovery in {"transient", "prompt"} else 1)

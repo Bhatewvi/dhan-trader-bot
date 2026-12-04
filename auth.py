@@ -38,6 +38,7 @@ from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from dotenv import dotenv_values
 
 try:
     from dhanhq import DhanContext, DhanLogin
@@ -48,6 +49,14 @@ except ImportError:
 # Token file location (in project root)
 TOKEN_FILE = Path(__file__).parent / ".dhan_token.json"
 _TOKEN_LOCK = threading.RLock()
+AUTO_LOGIN_COOLDOWN_SECONDS = 65.0
+AUTO_LOGIN_PAUSE_MESSAGE = (
+    "Access token expired/rejected - update DHAN_ACCESS_TOKEN in .env "
+    "or wait for 65s auto-login cooldown"
+)
+_LAST_AUTO_LOGIN_ATTEMPT: Optional[float] = None
+_ACTIVE_CREDENTIALS: Optional["DhanCredentials"] = None
+_REJECTED_TOKENS: set[str] = set()
 RENEW_URL = "/v2/RenewToken"
 PROFILE_URL = "/v2/profile"
 GENERATE_TOKEN_URL = "/app/generateAccessToken"
@@ -73,6 +82,10 @@ class TransientAuthError(AuthError):
     pass
 
 
+class AutoLoginCooldownError(TransientAuthError):
+    pass
+
+
 class NonRetryableAuthError(AuthError):
     pass
 
@@ -84,6 +97,7 @@ def redact_sensitive(value: object) -> str:
         return text
     secrets = (
         os.getenv("DHAN_ACCESS_TOKEN"),
+        os.getenv("DHAN_CLIENT_ID"),
         os.getenv("DHAN_PIN"),
         os.getenv("DHAN_TOTP_CODE"),
         os.getenv("DHAN_TOTP_SECRET"),
@@ -125,6 +139,7 @@ class DhanCredentials:
 
 def save_credentials(credentials: DhanCredentials) -> None:
     """Atomically save credentials without printing secret material."""
+    global _ACTIVE_CREDENTIALS
     TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
         dir=str(TOKEN_FILE.parent),
@@ -146,6 +161,43 @@ def save_credentials(credentials: DhanCredentials) -> None:
         raise
     os.environ["DHAN_CLIENT_ID"] = credentials.client_id
     os.environ["DHAN_ACCESS_TOKEN"] = credentials.access_token
+    _ACTIVE_CREDENTIALS = credentials
+
+
+def token_rejected(token: str) -> bool:
+    with _TOKEN_LOCK:
+        return token in _REJECTED_TOKENS
+
+
+def reject_access_token(token: str) -> None:
+    with _TOKEN_LOCK:
+        _REJECTED_TOKENS.add(token)
+
+
+def _available_credentials(client_id: str) -> Optional[DhanCredentials]:
+    global _ACTIVE_CREDENTIALS
+    env = dotenv_values(TOKEN_FILE.parent / ".env")
+    candidates = (
+        _ACTIVE_CREDENTIALS, load_credentials(),
+        DhanCredentials(client_id, (env.get("DHAN_ACCESS_TOKEN") or "").strip()),
+        DhanCredentials(client_id, os.getenv("DHAN_ACCESS_TOKEN", "").strip()),
+    )
+    for credentials in candidates:
+        if (credentials is not None and credentials.client_id == client_id
+                and credentials.access_token not in _REJECTED_TOKENS
+                and inspect_token_state(credentials)[0] not in {TokenState.MISSING, TokenState.EXPIRED}):
+            _ACTIVE_CREDENTIALS = credentials
+            return credentials
+    return None
+
+
+def _claim_auto_login_slot() -> None:
+    global _LAST_AUTO_LOGIN_ATTEMPT
+    now = time.monotonic()
+    if (_LAST_AUTO_LOGIN_ATTEMPT is not None
+            and now - _LAST_AUTO_LOGIN_ATTEMPT < AUTO_LOGIN_COOLDOWN_SECONDS):
+        raise AutoLoginCooldownError(AUTO_LOGIN_PAUSE_MESSAGE)
+    _LAST_AUTO_LOGIN_ATTEMPT = now
 
 
 def update_env_token(access_token: str) -> None:
@@ -411,6 +463,17 @@ def generate_fresh_token(
     pin: Optional[str] = None,
     totp_code: Optional[str] = None,
 ) -> DhanCredentials:
+    """Serialize token generation and reserve its slot even on HTTP failure."""
+    with _TOKEN_LOCK:
+        _claim_auto_login_slot()
+        return _generate_fresh_token(client_id, pin, totp_code)
+
+
+def _generate_fresh_token(
+    client_id: Optional[str] = None,
+    pin: Optional[str] = None,
+    totp_code: Optional[str] = None,
+) -> DhanCredentials:
     """Generate a fresh access token via TOTP and verify it with profile."""
     client_id = (client_id or os.getenv("DHAN_CLIENT_ID", "")).strip()
     pin = (pin or os.getenv("DHAN_PIN", "")).strip()
@@ -463,7 +526,26 @@ def generate_fresh_token(
 
 def recover_access_token(
     client_id: str, interactive: bool = False,
+    rejected_token: Optional[str] = None,
 ) -> DhanCredentials:
+    global _ACTIVE_CREDENTIALS
+    with _TOKEN_LOCK:
+        if rejected_token:
+            _REJECTED_TOKENS.add(rejected_token)
+        credentials = _available_credentials(client_id)
+        if credentials is not None:
+            return credentials
+        if not os.getenv("DHAN_PIN", "").strip() or not (
+            os.getenv("DHAN_TOTP_SECRET", "").strip() or os.getenv("DHAN_TOTP_CODE", "").strip()
+        ):
+            if not interactive:
+                raise NonRetryableAuthError(AUTO_LOGIN_PAUSE_MESSAGE)
+        credentials = _recover_access_token(client_id, interactive)
+        _ACTIVE_CREDENTIALS = credentials
+        return credentials
+
+
+def _recover_access_token(client_id: str, interactive: bool) -> DhanCredentials:
     """Try configured TOTP credentials, then offer bounded secure console login."""
     try:
         return generate_fresh_token(client_id=client_id)
@@ -493,6 +575,15 @@ def renew_active_token(
     now: Optional[datetime] = None,
     opener: Optional[Callable] = None,
 ) -> DhanCredentials:
+    with _TOKEN_LOCK:
+        return _renew_active_token(credentials, now, opener)
+
+
+def _renew_active_token(
+    credentials: Optional[DhanCredentials] = None,
+    now: Optional[datetime] = None,
+    opener: Optional[Callable] = None,
+) -> DhanCredentials:
     """Renew an active token with bounded transient retries."""
     del opener  # Reserved for dependency injection; urllib is the current transport.
     credentials = credentials or load_credentials()
@@ -500,6 +591,8 @@ def renew_active_token(
         raise AuthError("No saved Dhan credentials are available")
 
     state, _expiry, _remaining = inspect_token_state(credentials, now=now)
+    if token_rejected(credentials.access_token):
+        raise ExpiredTokenError(AUTO_LOGIN_PAUSE_MESSAGE)
     if state == TokenState.MISSING:
         raise AuthError("Dhan access token is missing")
     if state == TokenState.EXPIRED:
@@ -517,6 +610,7 @@ def renew_active_token(
     max_attempts = max(1, min(max_attempts, 10))
 
     for attempt in range(max_attempts):
+        _claim_auto_login_slot()
         status, parsed = _http_json(
             "GET",
             base_url + RENEW_URL,
@@ -584,6 +678,12 @@ def ensure_access_token(
             raise AuthError("No Dhan credentials are available")
 
         state, _expiry, _remaining = inspect_token_state(credentials, now=now)
+        if token_rejected(credentials.access_token):
+            if allow_fresh_totp:
+                return recover_access_token(
+                    credentials.client_id, rejected_token=credentials.access_token,
+                )
+            raise ExpiredTokenError(AUTO_LOGIN_PAUSE_MESSAGE)
         if state == TokenState.ACTIVE_VALID:
             return credentials
         if state == TokenState.EXPIRED:
@@ -614,13 +714,10 @@ def get_access_token() -> str:
     Raises:
         ValueError: If no token is available
     """
-    credentials = load_credentials()
+    with _TOKEN_LOCK:
+        credentials = _available_credentials(get_client_id())
     if credentials:
         return credentials.access_token
-
-    env_token = os.getenv("DHAN_ACCESS_TOKEN")
-    if env_token and env_token != "YOUR_ACCESS_TOKEN":
-        return env_token
 
     raise ValueError(
         "No access token found. Run 'python auth.py' to authenticate, "
@@ -868,7 +965,6 @@ def show_status() -> None:
     credentials = load_credentials()
     if credentials:
         print("[OK] Authenticated (saved token)")
-        print(f"  Client ID: {credentials.client_id}")
         print(f"  Token file: {TOKEN_FILE}")
         state, _expiry, remaining = inspect_token_state(credentials)
         print(f"  Status: {state.value}")

@@ -177,7 +177,7 @@ def test_transient_429_is_bounded(monkeypatch):
     monkeypatch.setenv("DHAN_TOKEN_REFRESH_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(auth, "_http_json", lambda *args, **kwargs: (429, {}))
     monkeypatch.setattr(auth.time, "sleep", lambda _delay: None)
-    with pytest.raises(auth.TransientAuthError, match="bounded retries"):
+    with pytest.raises(auth.AutoLoginCooldownError, match="65s"):
         auth.renew_active_token(credentials, now=now)
 
 

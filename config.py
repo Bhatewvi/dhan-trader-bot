@@ -94,7 +94,7 @@ def get_dhan_context():
         from auth import get_dhan_context as auth_get_context
 
         return auth_get_context()
-    except (ImportError, ValueError):
+    except ImportError:
         from dhanhq import DhanContext
 
         return DhanContext(CLIENT_ID, ACCESS_TOKEN)
