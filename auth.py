@@ -35,9 +35,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from dotenv import dotenv_values
+from dhan_rate_limiter import create_dhan_context, paced_call
 
 try:
     from dhanhq import DhanContext, DhanLogin
@@ -345,6 +346,17 @@ def _http_json(
     payload: Optional[dict] = None,
     timeout: float = 10.0,
 ) -> tuple[int, dict]:
+    return paced_call(url, _unpaced_http_json, method, url, headers, payload, timeout)
+
+
+def _unpaced_http_json(
+    method: str,
+    url: str,
+    headers: Optional[dict[str, str]] = None,
+    payload: Optional[dict] = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict]:
+    global _LAST_AUTO_LOGIN_ATTEMPT
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
@@ -354,6 +366,8 @@ def _http_json(
     if headers:
         request_headers.update(headers)
     request = Request(url, data=data, headers=request_headers, method=method)
+    if urlsplit(url).path.lower() in {"/app/generateaccesstoken", "/v2/renewtoken"}:
+        _LAST_AUTO_LOGIN_ATTEMPT = time.monotonic()
     try:
         with urlopen(request, timeout=timeout) as response:
             status = getattr(response, "status", response.getcode())
@@ -745,7 +759,7 @@ def get_dhan_context() -> DhanContext:
     Raises:
         ValueError: If credentials not available
     """
-    return DhanContext(get_client_id(), get_access_token())
+    return create_dhan_context(get_client_id(), get_access_token())
 
 
 def oauth_login() -> DhanCredentials:
@@ -788,7 +802,10 @@ def oauth_login() -> DhanCredentials:
     # Step 1: Generate consent
     print("Step 1: Generating login session...")
     try:
-        consent_id = dhan_login.generate_login_session(app_id, app_secret)
+        consent_id = paced_call(
+            DhanLogin.AUTH_BASE_URL + "/app/generate-consent",
+            dhan_login.generate_login_session, app_id, app_secret,
+        )
         print(f"[OK] Consent ID generated: {consent_id}")
     except Exception as e:
         print(f"Error generating login session: {e}")
@@ -819,7 +836,10 @@ def oauth_login() -> DhanCredentials:
     print()
     print("Step 2: Exchanging Token ID for Access Token...")
     try:
-        access_token = dhan_login.consume_token_id(token_id, app_id, app_secret)
+        access_token = paced_call(
+            DhanLogin.AUTH_BASE_URL + "/app/consumeApp-consent",
+            dhan_login.consume_token_id, token_id, app_id, app_secret,
+        )
         print("[OK] Access token obtained successfully!")
     except Exception as e:
         print(f"Error obtaining access token: {e}")
@@ -829,7 +849,9 @@ def oauth_login() -> DhanCredentials:
     print()
     print("Step 3: Validating token...")
     try:
-        user_info = dhan_login.user_profile(access_token)
+        user_info = paced_call(
+            DhanLogin.API_BASE_URL + "/profile", dhan_login.user_profile, access_token,
+        )
         print(f"[OK] Logged in as: {user_info.get('name', 'Unknown')}")
     except Exception as e:
         print(f"Warning: Could not validate profile: {e}")

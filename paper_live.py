@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 from dhanhq import DhanContext, dhanhq
-from dhanhq.dhan_http import DhanHTTP
+from dhan_rate_limiter import PacedDhanHTTP
 
 from auth import (
     AUTO_LOGIN_PAUSE_MESSAGE,
@@ -351,7 +351,7 @@ class QuoteRetryDeferred(RuntimeError):
     pass
 
 
-class PaperMarketDataHTTP(DhanHTTP):
+class PaperMarketDataHTTP(PacedDhanHTTP):
     def _parse_response(self, response):
         # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
         try:

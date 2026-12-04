@@ -95,9 +95,9 @@ def get_dhan_context():
 
         return auth_get_context()
     except ImportError:
-        from dhanhq import DhanContext
+        from dhan_rate_limiter import create_dhan_context
 
-        return DhanContext(CLIENT_ID, ACCESS_TOKEN)
+        return create_dhan_context(CLIENT_ID, ACCESS_TOKEN)
 
 # =============================================================================
 # TRADING MODE

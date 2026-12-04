@@ -13,6 +13,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolate_auth_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path / "shared_dhan"))
     import auth
 
     monkeypatch.setattr(auth, "TOKEN_FILE", tmp_path / ".dhan_token.json")
