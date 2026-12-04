@@ -21,12 +21,16 @@ from dhanhq import DhanContext, dhanhq
 from dhanhq.dhan_http import DhanHTTP
 
 from auth import (
+    AUTO_LOGIN_PAUSE_MESSAGE,
+    AutoLoginCooldownError,
     AuthError,
     ExpiredTokenError,
     TransientAuthError,
-    load_credentials,
+    get_client_id,
+    reject_access_token,
     recover_access_token,
     redact_sensitive,
+    token_rejected,
     verify_profile,
 )
 from config import (
@@ -383,7 +387,8 @@ def response_data(response):
             message += f" ({code})"
         if status == 429 or code == "RL001":
             raise DhanRateLimitError(message)
-        if status == 401 or (code == "DH-906" and token_message in {
+        if status == 401 or (status in (400, 403) and code == "DH-901") or (
+            status in (400, 403) and code == "DH-906" and token_message in {
             "invalid token", "invalid access token", "token expired",
             "token is expired", "token has expired", "access token expired",
             "token is not active",
@@ -651,7 +656,8 @@ class PaperLive:
         self.client = client
         self._request_times = {}
         self._quote_rejection_logs = {}
-        self._auth_retry_after = 0.0
+        self._data_auth_rejected = False
+        self._data_auth_notice = False
         self._expiries = None
         self.master = master
         self.future = future
@@ -745,6 +751,12 @@ class PaperLive:
         kinds = ("data", "chain") if kind == "chain" else (kind,)
         attempt = 0
         auth_recovered = False
+        if self._data_auth_rejected or token_rejected(self.client.dhan_http.access_token):
+            try:
+                self.recover_data_auth()
+            except AuthError as error:
+                self.pause_data_auth(error)
+            auth_recovered = True
         while True:
             now = time.monotonic()
             wait = max(
@@ -759,17 +771,15 @@ class PaperLive:
             try:
                 return response_data(method(*args, **kwargs))
             except DhanDataAuthError as error:
+                self._data_auth_rejected = True
+                reject_access_token(self.client.dhan_http.access_token)
                 if auth_recovered:
-                    raise DhanDataAuthError(
-                        f"{kind} request: {error}; token recovery did not restore data access"
-                    ) from error
+                    self.pause_data_auth(error)
                 auth_recovered = True
                 try:
                     self.recover_data_auth()
-                except (AuthError, DhanDataAuthError) as recovery_error:
-                    raise DhanDataAuthError(
-                        f"{kind} request: {error}; {redact_sensitive(recovery_error)}"
-                    ) from recovery_error
+                except AuthError as recovery_error:
+                    self.pause_data_auth(recovery_error)
             except DhanTransientDataError as error:
                 if attempt == 2:
                     raise type(error)(f"{kind} request: {error}") from error
@@ -782,24 +792,24 @@ class PaperLive:
 
     def recover_data_auth(self):
         previous = self.client.dhan_http
-        credentials = load_credentials()
-        if not (
-            credentials is not None
-            and credentials.client_id == previous.client_id
-            and credentials.access_token != previous.access_token
-        ):
-            now = time.monotonic()
-            if now < self._auth_retry_after:
-                raise DhanDataAuthError(
-                    "Automatic data login is cooling down; fresh logins are limited to once per 60 seconds"
-                )
-            self._auth_retry_after = now + 60
-            credentials = recover_access_token(previous.client_id, interactive=False)
+        credentials = recover_access_token(
+            previous.client_id, interactive=False, rejected_token=previous.access_token,
+        )
+        if credentials.access_token == previous.access_token:
+            raise ExpiredTokenError(AUTO_LOGIN_PAUSE_MESSAGE)
         self.client.dhan_http = PaperMarketDataHTTP(
             credentials.client_id, credentials.access_token,
         )
         previous.session.close()
+        self._data_auth_rejected = False
+        self._data_auth_notice = False
         print("Market-data token rejected; retrying with updated credentials", flush=True)
+
+    def pause_data_auth(self, error):
+        if not self._data_auth_notice:
+            print(AUTO_LOGIN_PAUSE_MESSAGE, flush=True)
+            self._data_auth_notice = True
+        raise DhanDataAuthError(AUTO_LOGIN_PAUSE_MESSAGE) from error
 
     def log_quote_rejection(self, error, option_side=None, strike=None):
         key = (error.context["security_id"], error.context["order_side"], error.reason)
@@ -1251,16 +1261,29 @@ def main():
         if stopping:
             return
         deadline = min(end, datetime.now(IST) + timedelta(minutes=args.duration_minutes)) if args.duration_minutes else end
-        context = get_dhan_context()
+        try:
+            context = get_dhan_context()
+        except ValueError:
+            try:
+                credentials = recover_access_token(get_client_id(), interactive=False)
+            except (AuthError, ValueError):
+                raise SystemExit(AUTO_LOGIN_PAUSE_MESSAGE) from None
+            context = DhanContext(credentials.client_id, credentials.access_token)
         retry_delay = 5
         while not stopping and datetime.now(IST) < deadline:
             try:
+                if token_rejected(context.get_access_token()):
+                    credentials = recover_access_token(
+                        context.get_client_id(), rejected_token=context.get_access_token(),
+                    )
+                    context = DhanContext(credentials.client_id, credentials.access_token)
                 try:
                     profile = verify_profile(context.get_client_id(), context.get_access_token())
                 except ExpiredTokenError:
                     print("Dhan rejected the saved token; re-authenticating with PIN/TOTP", flush=True)
                     credentials = recover_access_token(
                         context.get_client_id(), interactive=False,
+                        rejected_token=context.get_access_token(),
                     )
                     context = DhanContext(credentials.client_id, credentials.access_token)
                     profile = verify_profile(context.get_client_id(), context.get_access_token())
@@ -1268,6 +1291,9 @@ def main():
                     raise RuntimeError("Dhan profile does not match the configured client")
                 master = load_master()
                 break
+            except AutoLoginCooldownError:
+                print(AUTO_LOGIN_PAUSE_MESSAGE, flush=True)
+                time.sleep(min(65, max(0, (deadline - datetime.now(IST)).total_seconds())))
             except (TransientAuthError, requests.RequestException) as error:
                 print(f"Startup data temporarily unavailable ({type(error).__name__}); retrying in {retry_delay}s", flush=True)
                 time.sleep(min(retry_delay, max(0, (deadline - datetime.now(IST)).total_seconds())))
@@ -1306,6 +1332,8 @@ def main():
                     if time.monotonic() >= next_candle_check:
                         next_candle_check = time.monotonic() + 15
                         bot.candles(datetime.now(IST))
+                except DhanDataAuthError:
+                    next_candle_check = time.monotonic() + 15
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
                     # quote() already logs these rejections with repeat suppression.
                     if not isinstance(error, QuoteRejection):

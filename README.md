@@ -471,7 +471,9 @@ The authentication module supports:
 - TOTP access-token generation through `POST /app/generateAccessToken` with
   Dhan's required query parameters. These include credentials and must not be logged.
 - Profile verification through `GET /v2/profile`.
-- Single-flight renewal locking.
+- Process-wide single-flight token caching and login/renewal locking.
+- A monotonic minimum 65-second gap between token-generation/renewal attempts,
+  including failed attempts; fast data retries never bypass this cooldown.
 - Atomic `.dhan_token.json` persistence.
 - Optional atomic `DHAN_ACCESS_TOKEN` update in `.env`.
 
@@ -495,13 +497,19 @@ it. This recovery never places orders.
 
 Authentication recovery also applies to market-data requests during a paper
 session. Dhan can report a rejected token as HTTP 400 / `DH-906` with
-`Invalid Token`, despite a locally unexpired JWT. Only HTTP 401 or a recognized
-token-rejection message for `DH-906` triggers recovery; other parameter and
+`Invalid Token`, despite a locally unexpired JWT. HTTP 401, HTTP 400/403 with
+`DH-901`, or a recognized token-rejection message for `DH-906` triggers recovery; other parameter and
 subscription errors remain errors. The runner first adopts newer saved
 credentials for the same client, otherwise attempts one automatic login. It
 replaces the shared market-data transport and retries the failed request once.
-Fresh logins are limited to once per 60 seconds if access remains broken;
-newer saved credentials can still be adopted during that cooldown. No entries
+The rejected token is never sent again. If recovery is unavailable, polling
+pauses with one operator notice:
+`Access token expired/rejected - update DHAN_ACCESS_TOKEN in .env or wait for 65s auto-login cooldown`.
+Recovery reuses memory/disk credentials or a manually updated local `.env`;
+automatic generation is limited to once per 65 seconds, including startup.
+The lock and cooldown are per process, not shared across independent bots.
+Market-feed POST requests use the SDK's `access-token`, `client-id`, and
+`Content-Type: application/json` headers with JSON instrument payloads. No entries
 are made from missing/stale candles, and unsuccessful exit pricing never
 fabricates a closed position. Concurrent independent token generation in
 other bots may invalidate a running session's credentials.

@@ -98,6 +98,7 @@ def test_data_token_recovery_retries_bound_method_with_new_transport(
     tmp_path, monkeypatch, use_saved_token
 ):
     from auth import DhanCredentials
+    import auth
     from dhanhq import DhanContext, dhanhq
 
     client = dhanhq(DhanContext("client", "old-token"))
@@ -113,13 +114,13 @@ def test_data_token_recovery_retries_bound_method_with_new_transport(
     new_transport.post.return_value = {"status": "success", "data": historical()}
     factory = Mock(return_value=new_transport)
     recover = Mock(return_value=fresh)
-    monkeypatch.setattr(paper_live, "load_credentials", lambda: fresh if use_saved_token else None)
-    monkeypatch.setattr(paper_live, "recover_access_token", recover)
+    monkeypatch.setattr(auth, "load_credentials", lambda: fresh if use_saved_token else None)
+    monkeypatch.setattr(auth, "generate_fresh_token", recover)
+    monkeypatch.setenv("DHAN_PIN", "123456")
+    monkeypatch.setenv("DHAN_TOTP_CODE", "123456")
     monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", factory)
     monkeypatch.setattr(paper_live.time, "sleep", Mock())
     bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
-    if use_saved_token:
-        bot._auth_retry_after = float("inf")
     result = bot.request_data(
         "data", client.intraday_minute_data, "2", "NSE_FNO", "FUTIDX",
         "2026-11-30", "2026-12-01",
@@ -137,6 +138,7 @@ def test_repeated_token_rejections_do_not_loop_or_hammer_login(
     tmp_path, monkeypatch, recovery_fails
 ):
     from auth import DhanCredentials, NonRetryableAuthError
+    import auth
 
     client = Mock()
     client.dhan_http.client_id = "client"
@@ -149,17 +151,21 @@ def test_repeated_token_rejections_do_not_loop_or_hammer_login(
     recover = Mock(return_value=DhanCredentials("client", "new-token"))
     if recovery_fails:
         recover.side_effect = NonRetryableAuthError("PIN/TOTP rejected")
-    monkeypatch.setattr(paper_live, "load_credentials", lambda: None)
-    monkeypatch.setattr(paper_live, "recover_access_token", recover)
-    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(auth, "load_credentials", lambda: None)
+    monkeypatch.setattr(auth, "_generate_fresh_token", recover)
+    monkeypatch.setenv("DHAN_PIN", "123456")
+    monkeypatch.setenv("DHAN_TOTP_CODE", "123456")
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock(return_value=Mock(
+        client_id="client", access_token="new-token",
+    )))
     monkeypatch.setattr(paper_live.time, "monotonic", lambda: 10.0)
     monkeypatch.setattr(paper_live.time, "sleep", Mock())
     bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
     for _ in range(2):
         with pytest.raises(paper_live.DhanDataAuthError):
             bot.request_data("data", method)
-    recover.assert_called_once_with("client", interactive=False)
-    assert method.call_count == (2 if recovery_fails else 3)
+    assert recover.call_count == 1
+    assert method.call_count == (1 if recovery_fails else 2)
     client.place_order.assert_not_called()
 
 
@@ -1891,7 +1897,6 @@ def test_startup_recovers_rejected_token_or_exits_safely(
         generate.side_effect = [paper_live.TransientAuthError("temporary"), fresh]
         profile.side_effect = [
             ExpiredTokenError("rejected"),
-            ExpiredTokenError("rejected"),
             {"dhanClientId": "client"},
         ]
     bot = Mock(position=None, report={})
@@ -1928,7 +1933,7 @@ def test_startup_recovers_rejected_token_or_exits_safely(
             paper_live.main()
         master.assert_not_called()
         client_factory.assert_not_called()
-        assert generate.call_count == 1
+        assert generate.call_count == (0 if recovery == "missing_totp" else 1)
     else:
         paper_live.main()
         assert generate.call_count == (2 if recovery == "transient" else 1)
