@@ -630,7 +630,8 @@ def executable_quote(
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
-            "best_ask": best_ask, "spread_bps": spread_bps,
+            "best_ask": best_ask, "spread_points": best_ask - best_bid,
+            "spread_bps": spread_bps,
             "last_trade_time": trade_time.isoformat(),
             "ltt_age_seconds": round(age, 6),
             "future_delta_seconds": round(future_delta, 6),

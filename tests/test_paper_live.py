@@ -1572,6 +1572,7 @@ def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bi
     assert bot.report["closed_trades"][0]["net_pnl"] is None
     assert bot.report["closed_trades"][0]["entry_quote"]["best_bid"] == 100
     assert bot.report["closed_trades"][0]["entry_quote"]["best_ask"] == 101
+    assert bot.report["closed_trades"][0]["entry_quote"]["spread_points"] == 1
     assert bot.report["closed_trades"][0]["exit_quote"]["best_bid"] == exit_bid
     assert bot.report["closed_trades"][0]["entry_controls"]["max_spread_bps"] == 0
     assert bot.report["live_orders_enabled"] is False

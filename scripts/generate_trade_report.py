@@ -240,7 +240,10 @@ def normalize_trade(row: dict, index: str | None, source: str, notes: list[str])
     if stop is not None and stop <= 0:
         notes.append(f"{source}: non-positive nominal stop; {NOT_OBSERVED}")
         stop = None
-    spread_points = optional(first(row, "entry_spread_points", "spread_points"), "spread points")
+    spread_points_raw = first(row, "entry_spread_points", "spread_points")
+    if spread_points_raw is None:
+        spread_points_raw = quote.get("spread_points")
+    spread_points = optional(spread_points_raw, "spread points")
     bid, ask = optional(quote.get("best_bid"), "best bid"), optional(quote.get("best_ask"), "best ask")
     if spread_points is None and bid is not None and ask is not None and 0 < bid <= ask:
         spread_points = ask - bid
@@ -651,8 +654,9 @@ def diagnosis_markdown(data: ReportData) -> str:
         "3. Trial PAPER_LIVE_EXIT_PRIORITY=true to avoid chart REST calls while holding a position. "
         "Keep sequential pacing, quote freshness/depth validation and all protective exits; never invent fills "
         "when data is rejected. This cannot guarantee stop execution at the configured level.",
-        "4. Compare PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20 against the unchanged default. "
-        "Use the session/hold tables below; do not infer midday loss causation when no midday entries were observed.",
+        "4. The hard PAPER entry windows are 09:25-11:30 and 13:30-14:20; configured windows can only narrow them. "
+        "Compare narrower windows only as separate experiments. Use the session/hold tables below; "
+        "do not infer midday loss causation when no midday entries were observed.",
         "5. Compare PAPER_LIVE_ITM_STEPS=0/1/2, entry spread bps caps 15/25/40 and point caps 0.5/1/2 "
         "as separate PAPER experiments, including the disabled-filter baseline. ITM is not proven superior "
         "when its observations are missing. Include estimated costs and rejected opportunities; do not "

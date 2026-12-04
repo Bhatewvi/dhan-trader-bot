@@ -127,11 +127,75 @@ New simulated entries record actual signal close/EMA9/VWAP/RSI and control
 settings; historical missing indicators are not backfilled.
 
 Candidate **PAPER-only, out-of-sample** comparisons: loss cooldown 600/900 seconds,
-consecutive-loss limit 2, windows `09:25-11:30,13:30-14:20`, ATM versus ITM 1/2,
-and bps caps 15/25/40 or point caps 0.5/1/2. Test one change at a time against the
-unchanged baseline across multiple days, including skipped winners and fees.
+consecutive-loss limit 2, narrower entry windows, ATM versus ITM 1/2, and bps caps
+15/25/40 or point caps 0.5/1/2. Test one change at a time against the same
+documented baseline across multiple days, including estimated fees.
 These are experiments, not calibrated profitable settings. No actual `.env`
 files, guards or workers are changed automatically.
+
+### Next-session PAPER readiness and experiment runbook
+
+About 15 minutes before market open, from the BANKNIFTY project run:
+
+```powershell
+py -3.13 scripts\paper_preflight.py
+```
+
+Only run it yourself when local use of the already-saved Dhan credentials is
+authorized. It checks each project's effective PAPER/LIVE flags, identity and
+fund-limit response, index and futures master records, broker expiry list,
+option chain and CE/PE contract metadata including actual lot sizes. It uses
+fixed Dhan endpoints, performs no login or token renewal, does not submit
+orders, and does not start trading workers. All three projects must resolve the
+same writable shared pacer directory. The pre-flight may create/update pacer
+lock/state files and a temporary writability probe; it does not write credentials,
+config, trade artifacts or trading logs. Its output omits credentials and raw
+broker responses. A failed or unavailable check means **NOT READY**; a PASS
+does not establish market liquidity, a future successful fill, profitability,
+or an active session's `live_orders_enabled` flag. Option chains may be
+unavailable before open; recheck when data is available. The literal
+last-Tuesday BANKNIFTY expiry selector may not recognize holiday-shifted expiry.
+
+Record each workspace's existing PAPER settings as the baseline, without
+recording credentials. Keep `TRADING_MODE=PAPER`, `PAPER_TRADING=true`,
+`LIVE_TRADING_MODE=false`, `ALLOW_LIVE_ORDERS=false`,
+`LIVE_FEED_VALIDATED=false` and `LIVE_ORDER_GUARD_VALIDATED=false`. Preserve
+existing stop, target, trailing stop, loss caps and cooldowns. Do not loosen a
+guard to establish a baseline: the NIFTY example already specifies a
+consecutive-loss limit of 2. Active overrides must be checked by the operator.
+No setup command changes actual environment files.
+
+The hard entry windows are `PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20`
+(end-exclusive); settings may narrow, not widen, those limits. Existing
+positions continue exit evaluation through the 15:00 IST safety cutoff. The
+20-minute base hold can extend up to 40 minutes only while each observed
+executable bid remains above entry; unavailable or rejected quotes can delay
+an exit.
+
+For Session 1, use these common PAPER values and change **only**
+`PAPER_LIVE_EXIT_PRIORITY` from a recorded `false` baseline to `true`:
+
+```text
+TRADING_MODE=PAPER
+PAPER_TRADING=true
+LIVE_TRADING_MODE=false
+ALLOW_LIVE_ORDERS=false
+LIVE_FEED_VALIDATED=false
+LIVE_ORDER_GUARD_VALIDATED=false
+PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20
+PAPER_LIVE_EXIT_PRIORITY=true
+```
+
+If priority or other values already differ, record that fact; do not describe
+the session as a single-variable change unless it actually is one. On later
+sessions, return to the same **safe** baseline and vary one control per test:
+`PAPER_LIVE_ITM_STEPS=1`, then `PAPER_LIVE_MAX_SPREAD_POINTS=1.0`, then
+`PAPER_LIVE_MAX_CONSECUTIVE_LOSSES=2` only where that tightens an otherwise
+disabled limit. If a stricter limit is already active, retain it rather than
+relaxing it for a test; a 2-loss trial is not a new experiment where already 2.
+Collect multiple comparable sessions; rejected opportunities can be counted,
+but their counterfactual P&L is `UNVERIFIED`. MFE, MAE and tick-level slippage
+are `NOT_OBSERVED` unless recorded; broker-confirmed fees are `UNVERIFIED`.
 
 ## 🏗️ Architecture
 

@@ -422,6 +422,15 @@ def test_loss_diagnosis_distinguishes_fee_drag_overshoot_and_cross_strike_reentr
     assert "ALREADY INCLUDED" in text and "not causal" in text
     assert "Tick-level slippage/depth-update timing: NOT_OBSERVED" in text
     assert "request-to-stop timeline: UNVERIFIED" in text
+    assert "hard PAPER entry windows" in text
+    assert "against the unchanged default" not in text
+
+
+def test_entry_spread_points_are_read_from_recorded_quote():
+    recorded = report.normalize_trade(trade(
+        entry_quote={"spread_points": 1.25},
+    ), "NIFTY", "recorded", [])
+    assert recorded.spread_points == Decimal("1.25")
 
 
 def test_overshoot_correlations_require_paired_nonconstant_samples():
