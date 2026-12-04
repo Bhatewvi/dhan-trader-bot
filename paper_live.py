@@ -602,7 +602,8 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
-            "best_ask": best_ask, "spread_bps": spread_bps,
+            "best_ask": best_ask, "spread_points": best_ask - best_bid,
+            "spread_bps": spread_bps,
         })
     return bid, ask, trade_time
 
