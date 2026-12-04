@@ -999,7 +999,7 @@ class PaperLive:
         next_start = next(
             (start for start, _ in PAPER_LIVE_TRADING_WINDOWS if start > current.time()), None
         )
-        windows = ",".join(format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS)
+        windows = ",".join(format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS) or "(none)"
         resume = (
             f"next window opens {next_start.isoformat(timespec='minutes')}"
             if next_start is not None else "no further window today"

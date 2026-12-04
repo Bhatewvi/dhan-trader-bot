@@ -304,8 +304,7 @@ owner in `recovery_history`. Previous-day unpriced positions or multiple
 same-day reports require manual reconciliation; they are never silently
 discarded.
 
-Optional `.env` entry filters apply only to `PAPER LIVE DATA`; defaults preserve
-the existing strategy and do not affect protective exits:
+Entry filters apply only to `PAPER LIVE DATA` and do not affect protective exits:
 
 ```text
 PAPER_LIVE_STOP_COOLDOWN_SECONDS=0
@@ -316,15 +315,15 @@ PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION=false
 PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS=0.0
 PAPER_LIVE_ENTRY_START_TIME=
 PAPER_LIVE_ENTRY_END_TIME=
-PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-15:00
+PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20
 ```
 
-`PAPER_LIVE_TRADING_WINDOWS` (default `09:25-11:30,13:30-15:00`) is a
+`PAPER_LIVE_TRADING_WINDOWS` (default `09:25-11:30,13:30-14:20`) is a
 comma-separated list of IST (`Asia/Kolkata`) `HH:MM-HH:MM` windows, each start
 inclusive and end exclusive, ascending and non-overlapping. New entries are
 allowed only inside a window, so the default skips pre-09:25 opening noise,
 the 11:30-13:30 lull (including the 11:45-13:15 midday consolidation, where
-breakout signals tend to chop and stop out) and post-15:00 close risk. The
+breakout signals tend to chop and stop out) and entries at or after 14:20. The
 check runs before any expiry-list, option-chain or quote request, so blocked
 periods spend no DhanHQ rate-limit budget, and a single notice is printed per
 blocked period. It only gates entries: open positions keep evaluating stop,
@@ -334,17 +333,21 @@ value fails at startup rather than allowing unrestricted entries.
 narrow these windows. The unused `NO_TRADE_MIDDAY_START`/`END` settings do not
 gate entries; use `PAPER_LIVE_TRADING_WINDOWS`.
 
-For a one-variable paper experiment, set
-`PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20`; entries stop at
-14:20 IST while open-position exits remain active. This is not a profitability
-guarantee and does not change the default.
+Configured windows are intersected with these hard limits: they may narrow
+but never widen them. A valid configuration with no overlap blocks all entries.
 
-For a separate opt-in hold experiment, set `MAX_POSITION_HOLD_MINUTES=30` and
-`PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS=2400`. After the base hold, a position
-continues only while its executable bid is strictly above its entry price; it
-exits with `MAX_HOLD` when that is no longer true or at 40 minutes. Stop,
-target and trailing exits remain active. The extension defaults to `0` (off);
+The default `MAX_POSITION_HOLD_MINUTES=20` and
+`PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS=2400` allow a promising position to
+extend beyond 20 minutes, up to 40 minutes, only while each observed executable
+bid is strictly above entry. At or below entry after the base hold, or at the
+40-minute ceiling, the next valid quote triggers `MAX_HOLD`. Stop, target and
+trailing exits remain active. Set the extension to `0` to disable it; other
 nonzero values must be at least the base hold and at most 2400 seconds.
+An 11:20 entry has its base checkpoint at 11:40 and ceiling at 12:00. Quotes
+are polled, not continuous; missing/rejected data can delay an exit.
+Existing environment values override the new hold defaults and are not changed
+automatically. In particular, an existing extension value of `0` disables it.
+These settings do not guarantee profitability.
 The configured session end may be earlier, but never later than 15:00 IST.
 At the deadline the runner attempts to price and close any open paper position;
 an unavailable valid quote can prevent a simulated close and is reported.

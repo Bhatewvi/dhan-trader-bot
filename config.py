@@ -6,6 +6,7 @@ Store sensitive credentials and strategy parameters here.
 import os
 import math
 import re
+import warnings
 from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
@@ -329,7 +330,7 @@ if (
 ):
     raise ValueError("PAPER_LIVE_ENTRY_START_TIME must precede PAPER_LIVE_ENTRY_END_TIME")
 
-DEFAULT_PAPER_LIVE_TRADING_WINDOWS = "09:25-11:30,13:30-15:00"
+DEFAULT_PAPER_LIVE_TRADING_WINDOWS = "09:25-11:30,13:30-14:20"
 
 
 def parse_trading_windows(raw: str, name: str = "PAPER_LIVE_TRADING_WINDOWS"):
@@ -357,11 +358,24 @@ def parse_trading_windows(raw: str, name: str = "PAPER_LIVE_TRADING_WINDOWS"):
     return tuple(windows)
 
 
-# New entries only inside these IST windows; the default skips pre-09:25 opening noise,
-# the 11:30-13:30 midday chop (incl. 11:45-13:15) and post-15:00 close risk. Exits are never gated.
-PAPER_LIVE_TRADING_WINDOWS = parse_trading_windows(
+def limit_paper_entry_windows(windows):
+    allowed = parse_trading_windows(DEFAULT_PAPER_LIVE_TRADING_WINDOWS)
+    return tuple(
+        (max(start, limit_start), min(end, limit_end))
+        for start, end in windows
+        for limit_start, limit_end in allowed
+        if max(start, limit_start) < min(end, limit_end)
+    )
+
+
+# Configured windows may narrow, but cannot widen, the fixed PAPER entry limits.
+_configured_paper_windows = parse_trading_windows(
     os.getenv("PAPER_LIVE_TRADING_WINDOWS", DEFAULT_PAPER_LIVE_TRADING_WINDOWS)
 )
+PAPER_LIVE_TRADING_WINDOWS = limit_paper_entry_windows(_configured_paper_windows)
+if PAPER_LIVE_TRADING_WINDOWS != _configured_paper_windows:
+    warnings.warn("PAPER_LIVE_TRADING_WINDOWS was restricted to the fixed PAPER entry limits",
+                  RuntimeWarning, stacklevel=1)
 
 # =============================================================================
 # RATE LIMITING
@@ -391,11 +405,11 @@ PAPER_END_SUMMARY_PATH = os.getenv(
 NO_TRADE_MIDDAY_START = os.getenv("NO_TRADE_MIDDAY_START", "")
 NO_TRADE_MIDDAY_END = os.getenv("NO_TRADE_MIDDAY_END", "")
 TRAILING_STOP_ENABLED = _env_bool("TRAILING_STOP_ENABLED", True)
-MAX_POSITION_HOLD_MINUTES = _env_int("MAX_POSITION_HOLD_MINUTES", 30)
+MAX_POSITION_HOLD_MINUTES = _env_int("MAX_POSITION_HOLD_MINUTES", 20)
 
 def _paper_promising_hold_seconds(base_minutes):
     name = "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS"
-    seconds = _paper_nonnegative(name, integer=True)
+    seconds = _paper_nonnegative(name, integer=True, default=2400)
     if seconds > 2400 or (seconds and seconds < base_minutes * 60):
         raise ValueError(f"{name} must be 0 or between the base hold and 2400 seconds")
     return seconds
