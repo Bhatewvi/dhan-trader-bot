@@ -39,6 +39,7 @@ from config import (
     FUTURES_EXCHANGE_SEGMENT,
     MAX_DAILY_LOSS,
     MAX_POSITION_HOLD_MINUTES,
+    PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS,
     NUM_LOTS,
     PAPER_LIVE_ENTRY_END_TIME,
     PAPER_LIVE_ENTRY_START_TIME,
@@ -1143,7 +1144,12 @@ class PaperLive:
         if not reason and bid >= position["target"]:
             reason = "TARGET"
         if not reason and held >= timedelta(minutes=MAX_POSITION_HOLD_MINUTES):
-            reason = "MAX_HOLD"
+            if not (
+                PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS
+                and held < timedelta(seconds=PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS)
+                and bid > position["entry_price"]
+            ):
+                reason = "MAX_HOLD"
         if not reason:
             self.update_step_trail(bid, now)
             trail_stop = position.get("step_trail", {}).get("stop_price")
