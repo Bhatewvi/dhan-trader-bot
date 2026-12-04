@@ -44,6 +44,8 @@ def paper_clock(monkeypatch):
     (429, b"", paper_live.DhanRateLimitError, "HTTP 429"),
     (200, b"", paper_live.DhanTransientDataError, "NON_JSON_RESPONSE"),
     (200, b"[]", paper_live.DhanTransientDataError, "INVALID_RESPONSE"),
+    (503, b'{"errorCode":"DH-906","errorMessage":"Invalid Token"}',
+     paper_live.DhanTransientDataError, "HTTP 503"),
     (401, b'{"errorCode":"DH-901","errorMessage":"private token"}',
      RuntimeError, "token validity"),
     (403, b"<html>private response</html>", RuntimeError, "access permissions"),
@@ -68,6 +70,65 @@ def test_http_success_preserves_sdk_payload_shape():
     assert paper_live.response_data(transport._parse_response(response)) == {
         "data": {"BSE_FNO": {"123": {"last_price": 100}}}
     }
+
+
+@pytest.mark.parametrize(("broker_message", "detail"), [
+    ("Invalid Token", "invalid token"),
+    ("Exchange Segment Not Activated, Not able to proceed", "segment"),
+    ("private token details", "contact Dhan"),
+])
+def test_dh906_reports_safe_reason_and_is_not_retried(
+    tmp_path, monkeypatch, broker_message, detail
+):
+    transport = paper_live.PaperMarketDataHTTP("test-client", "test-token")
+    response = requests.Response()
+    response.status_code = 400
+    response._content = json.dumps({
+        "errorCode": "DH-906", "errorMessage": broker_message,
+    }).encode()
+    method = Mock(return_value=transport._parse_response(response))
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+
+    with pytest.raises(paper_live.DhanRejectedDataError, match=detail) as caught:
+        bot.request_data("data", method)
+    assert "DH-906" in str(caught.value)
+    assert "private token details" not in str(caught.value)
+    method.assert_called_once()
+
+
+@pytest.mark.parametrize("open_position", [False, True])
+def test_main_stops_on_dh906_and_preserves_unpriced_position(
+    tmp_path, monkeypatch, open_position
+):
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "token"
+    bot = Mock()
+    bot.position = {"security_id": "123"} if open_position else None
+    bot.report = {}
+    bot.maybe_exit.side_effect = [None, RuntimeError("no price")] if open_position else None
+    bot.candles.side_effect = paper_live.DhanRejectedDataError("DH-906")
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "verify_profile", lambda *_: {"dhanClientId": "client"})
+    monkeypatch.setattr(paper_live, "load_master", lambda: None)
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "resolve_index_security_id", lambda *_: "51")
+    monkeypatch.setattr(paper_live, "dhanhq", Mock())
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", Mock(return_value=bot))
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
+
+    with pytest.raises(SystemExit, match="DH-906"):
+        paper_live.main()
+
+    bot.candles.assert_called_once()
+    assert bot.report["status"] == ("OPEN_POSITION_UNPRICED" if open_position else "ERROR")
+    bot.persist.assert_called_once()
+    assert bot.maybe_exit.call_count == (2 if open_position else 1)
 
 
 def test_temporary_market_data_failure_retries_but_access_failure_does_not(

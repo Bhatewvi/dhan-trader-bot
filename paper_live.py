@@ -316,6 +316,10 @@ class DhanRateLimitError(DhanTransientDataError):
     pass
 
 
+class DhanRejectedDataError(RuntimeError):
+    pass
+
+
 class PaperMarketDataHTTP(DhanHTTP):
     def _parse_response(self, response):
         # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
@@ -353,15 +357,30 @@ def response_data(response):
             message += f" ({code})"
         if status == 429 or code == "RL001":
             raise DhanRateLimitError(message)
-        if status in (401, 403):
-            raise RuntimeError(
-                message + "; check Dhan token validity and market-data access permissions"
-            )
         if isinstance(status, int) and (
             status == 408 or 500 <= status <= 599
             or (200 <= status <= 299 and code in ("NON_JSON_RESPONSE", "INVALID_RESPONSE"))
         ):
             raise DhanTransientDataError(message)
+        if code == "DH-906":
+            remarks = response.get("remarks", {})
+            broker_message = remarks.get("error_message")
+            if isinstance(broker_message, str):
+                broker_message = broker_message.strip().casefold()
+            if broker_message == "invalid token":
+                detail = "Dhan reported an invalid token; re-authenticate and restart"
+            elif broker_message == "exchange segment not activated, not able to proceed":
+                detail = "Dhan reported the exchange segment is not activated; check with Dhan"
+            else:
+                detail = (
+                    "Dhan rejected the request; check token, Data API access and instrument, "
+                    "or contact Dhan with the request category and error code"
+                )
+            raise DhanRejectedDataError(f"{message}; {detail}")
+        if status in (401, 403):
+            raise RuntimeError(
+                message + "; check Dhan token validity and market-data access permissions"
+            )
         raise RuntimeError(message)
     data = response.get("data")
     if not isinstance(data, dict):
@@ -693,6 +712,8 @@ class PaperLive:
                 delay = 2 ** (attempt + 1)
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
+            except DhanRejectedDataError as error:
+                raise DhanRejectedDataError(f"{kind} request: {error}") from error
             except RuntimeError as error:
                 raise RuntimeError(f"{kind} request: {error}") from error
 
@@ -1024,10 +1045,13 @@ class PaperLive:
 
     def candles(self, now):
         today = now.date()
-        data = self.request_data("data", self.client.intraday_minute_data,
-            self.future, FUTURES_EXCHANGE_SEGMENT, "FUTIDX", today.isoformat(),
-            (today + timedelta(days=1)).isoformat(), interval=1,
-        )
+        try:
+            data = self.request_data("data", self.client.intraday_minute_data,
+                self.future, FUTURES_EXCHANGE_SEGMENT, "FUTIDX", today.isoformat(),
+                (today + timedelta(days=1)).isoformat(), interval=1,
+            )
+        except DhanRejectedDataError as error:
+            raise DhanRejectedDataError(f"intraday candles: {error}") from error
         frame = completed_candles(data, now)
         latest = frame.index[-1]
         if latest == self.last_candle:
@@ -1137,6 +1161,9 @@ def main():
                     if time.monotonic() >= next_candle_check:
                         next_candle_check = time.monotonic() + 15
                         bot.candles(datetime.now(IST))
+                except DhanRejectedDataError as error:
+                    failed = True
+                    raise SystemExit(f"Market data unavailable: {error}") from None
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
                     # quote() already logs these rejections with repeat suppression.
                     if not isinstance(error, QuoteRejection):

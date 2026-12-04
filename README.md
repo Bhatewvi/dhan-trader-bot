@@ -429,6 +429,11 @@ attempts with backoff; HTTP 401/403 errors identify token/access checks instead
 of being retried within the request. Response bodies and credentials are not
 printed. Persistent broker or network failures still require restoring access;
 the runner does not substitute mock prices or relax execution checks.
+For DH-906, Dhan's message can have different meanings. The runner reports
+recognized safe reasons and stops instead of repeating the rejected request.
+For an invalid token, re-authenticate; otherwise check the Data API subscription,
+exchange segment and requested instrument with Dhan. Any open paper position is
+preserved in the report if it cannot be priced on exit.
 
 ### Runtime modes via `.env`
 
