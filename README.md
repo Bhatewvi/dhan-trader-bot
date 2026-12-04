@@ -473,7 +473,8 @@ The authentication module supports:
 - Active-token renewal through `GET /v2/RenewToken`.
 - Explicit expired-token rejection instead of unsafe renewal retries.
 - Bounded transient retries for transport, `429`, and `5xx` failures.
-- TOTP access-token generation through `POST /app/generateAccessToken`.
+- TOTP access-token generation through `POST /app/generateAccessToken` with
+  Dhan's required query parameters. These include credentials and must not be logged.
 - Profile verification through `GET /v2/profile`.
 - Single-flight renewal locking.
 - Atomic `.dhan_token.json` persistence.
@@ -485,6 +486,23 @@ live mode guards pass.
 
 Live token operations do not change `TRADING_MODE`, live order authorization,
 feed validation, or order-guard validation.
+
+If Dhan rejects the token at `paper_live.py` startup, the paper runner
+automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
+either `DHAN_TOTP_SECRET` or a current `DHAN_TOTP_CODE` are configured. Network,
+rate-limit, and server failures use the existing startup retry window. When
+running from the batch launcher, missing or rejected credentials trigger hidden
+PIN and current-TOTP prompts in the same console (up to three attempts). A
+successful login is saved and the paper session continues without restarting.
+Non-interactive runs never prompt and fail with login instructions if automatic
+login fails. A genuinely expired token needs a fresh login; `--renew` cannot
+revive it. This recovery never places orders.
+
+For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
+`DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt
+and takes precedence over a stale `DHAN_TOTP_CODE`; leave the latter empty.
+An explicitly entered current code overrides both. Valid Dhan credentials and
+TOTP setup remain required; authentication cannot be bypassed.
 
 `LIVE_FEED_VALIDATED` and `LIVE_ORDER_GUARD_VALIDATED` must represent real operator
 verification, not placeholders. Live LTT decoding, volume semantics, Dhan Scrip Master

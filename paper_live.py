@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -17,10 +18,17 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
-from dhanhq import dhanhq
+from dhanhq import DhanContext, dhanhq
 from dhanhq.dhan_http import DhanHTTP
 
-from auth import TransientAuthError, verify_profile
+from auth import (
+    AuthError,
+    ExpiredTokenError,
+    TransientAuthError,
+    recover_access_token,
+    redact_sensitive,
+    verify_profile,
+)
 from config import (
     INDEX_EXCHANGE_SEGMENT,
     INDEX_SECURITY_ID,
@@ -1297,7 +1305,15 @@ def main():
         retry_delay = 5
         while not stopping and datetime.now(IST) < deadline:
             try:
-                profile = verify_profile(context.get_client_id(), context.get_access_token())
+                try:
+                    profile = verify_profile(context.get_client_id(), context.get_access_token())
+                except ExpiredTokenError:
+                    print("Dhan rejected the saved token; re-authenticating with PIN/TOTP", flush=True)
+                    credentials = recover_access_token(
+                        context.get_client_id(), interactive=sys.stdin.isatty(),
+                    )
+                    context = DhanContext(credentials.client_id, credentials.access_token)
+                    profile = verify_profile(context.get_client_id(), context.get_access_token())
                 if str(profile.get("dhanClientId", "")) != context.get_client_id():
                     raise RuntimeError("Dhan profile does not match the configured client")
                 master = load_master()
@@ -1306,6 +1322,12 @@ def main():
                 print(f"Startup data temporarily unavailable ({type(error).__name__}); retrying in {retry_delay}s", flush=True)
                 time.sleep(min(retry_delay, max(0, (deadline - datetime.now(IST)).total_seconds())))
                 retry_delay = min(retry_delay * 2, 60)
+            except AuthError as error:
+                raise SystemExit(
+                    f"Paper startup authentication failed: {redact_sensitive(error)}. "
+                    "Run 'python auth.py --totp' or 'python auth.py' in this "
+                    "BANKNIFTY project, then restart the paper runner."
+                ) from None
         else:
             print("Paper session stopped before data became available", flush=True)
             return
