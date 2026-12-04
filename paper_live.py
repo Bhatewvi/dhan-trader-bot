@@ -24,6 +24,7 @@ from dhanhq.dhan_http import DhanHTTP
 from auth import (
     AuthError,
     ExpiredTokenError,
+    NonRetryableAuthError,
     TransientAuthError,
     recover_access_token,
     redact_sensitive,
@@ -320,6 +321,10 @@ class DhanRejectedDataError(RuntimeError):
     pass
 
 
+class DhanInvalidTokenDataError(DhanRejectedDataError):
+    pass
+
+
 class PaperMarketDataHTTP(DhanHTTP):
     def _parse_response(self, response):
         # The SDK loses HTTP status and logs a JSON error for empty/HTML responses.
@@ -368,7 +373,9 @@ def response_data(response):
             if isinstance(broker_message, str):
                 broker_message = broker_message.strip().casefold()
             if broker_message == "invalid token":
-                detail = "Dhan reported an invalid token; re-authenticate and restart"
+                raise DhanInvalidTokenDataError(
+                    f"{message}; Dhan reported an invalid token"
+                )
             elif broker_message == "exchange segment not activated, not able to proceed":
                 detail = "Dhan reported the exchange segment is not activated; check with Dhan"
             else:
@@ -713,7 +720,7 @@ class PaperLive:
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
             except DhanRejectedDataError as error:
-                raise DhanRejectedDataError(f"{kind} request: {error}") from error
+                raise type(error)(f"{kind} request: {error}") from error
             except RuntimeError as error:
                 raise RuntimeError(f"{kind} request: {error}") from error
 
@@ -1051,7 +1058,7 @@ class PaperLive:
                 (today + timedelta(days=1)).isoformat(), interval=1,
             )
         except DhanRejectedDataError as error:
-            raise DhanRejectedDataError(f"intraday candles: {error}") from error
+            raise type(error)(f"intraday candles: {error}") from error
         frame = completed_candles(data, now)
         latest = frame.index[-1]
         if latest == self.last_candle:
@@ -1153,6 +1160,8 @@ def main():
         )
         next_candle_check = 0.0
         failed = False
+        skip_session_end_exit = False
+        last_token_recovery = float("-inf")
         print(f"Paper-only live-data session started; report: {report_path}", flush=True)
         try:
             while not stopping and datetime.now(IST) < deadline:
@@ -1161,6 +1170,36 @@ def main():
                     if time.monotonic() >= next_candle_check:
                         next_candle_check = time.monotonic() + 15
                         bot.candles(datetime.now(IST))
+                except DhanInvalidTokenDataError:
+                    skip_session_end_exit = True
+                    if time.monotonic() - last_token_recovery < 60:
+                        failed = True
+                        raise SystemExit(
+                            "Dhan rejected the refreshed market-data token again; "
+                            "check Dhan access and re-authenticate before restarting."
+                        ) from None
+                    last_token_recovery = time.monotonic()
+                    print("Dhan rejected the market-data token; re-authenticating", flush=True)
+                    try:
+                        credentials = recover_access_token(context.get_client_id(), interactive=False)
+                        if credentials.client_id != context.get_client_id():
+                            raise NonRetryableAuthError("Dhan client ID changed during recovery")
+                        profile = verify_profile(credentials.client_id, credentials.access_token)
+                        if str(profile.get("dhanClientId", "")) != credentials.client_id:
+                            raise NonRetryableAuthError("Dhan profile does not match the configured client")
+                    except AuthError as error:
+                        failed = True
+                        raise SystemExit(
+                            f"Market-data token recovery failed: {redact_sensitive(error)}. "
+                            "Re-authenticate and restart the paper runner."
+                        ) from None
+                    context = DhanContext(credentials.client_id, credentials.access_token)
+                    client.dhan_http = PaperMarketDataHTTP(
+                        credentials.client_id, credentials.access_token
+                    )
+                    skip_session_end_exit = False
+                    next_candle_check = 0.0
+                    print("Market-data token refreshed; resuming paper session", flush=True)
                 except DhanRejectedDataError as error:
                     failed = True
                     raise SystemExit(f"Market data unavailable: {error}") from None
@@ -1175,7 +1214,7 @@ def main():
             failed = True
             raise
         finally:
-            if bot.position:
+            if bot.position and not skip_session_end_exit:
                 try:
                     bot.maybe_exit("SESSION_END")
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:

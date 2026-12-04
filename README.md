@@ -429,11 +429,14 @@ attempts with backoff; HTTP 401/403 errors identify token/access checks instead
 of being retried within the request. Response bodies and credentials are not
 printed. Persistent broker or network failures still require restoring access;
 the runner does not substitute mock prices or relax execution checks.
-For DH-906, Dhan's message can have different meanings. The runner reports
-recognized safe reasons and stops instead of repeating the rejected request.
-For an invalid token, re-authenticate; otherwise check the Data API subscription,
-exchange segment and requested instrument with Dhan. Any open paper position is
-preserved in the report if it cannot be priced on exit.
+For DH-906, Dhan's message can have different meanings. For a confirmed invalid
+market-data token during a session, the runner attempts non-interactive PIN/TOTP
+login, verifies the profile, and resumes with the refreshed data client without
+closing an open paper position. It does not repeatedly generate tokens: another
+rejection within 60 seconds or failed recovery stops the session and preserves
+any open position as unpriced for recovery. Other DH-906 failures stop with a
+safe reason; check the Data API subscription, exchange segment and requested
+instrument with Dhan. No mock prices or real orders are used.
 
 ### Runtime modes via `.env`
 
