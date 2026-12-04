@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import date, datetime
@@ -8,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from openpyxl import load_workbook
 
 from scripts import generate_trade_report as report
 
@@ -96,15 +98,34 @@ def test_multi_workspace_aggregation_and_read_only_exports(workspaces, tmp_path)
     assert nifty.observations["broker_net_pnl"] == report.UNVERIFIED
     assert nifty.observations["mfe_points"] is None
     assert nifty.observations["entry_rsi"] is None
-    markdown_path, csv_path = report.export_reports(data, tmp_path / "output", "test")
+    markdown_path, excel_path = report.export_reports(data, tmp_path / "output", "test")
     markdown = markdown_path.read_text(encoding="utf-8")
     assert "533.00" in markdown and "NOT_OBSERVED" in markdown
     assert "ESTIMATED_DHAN_2026_SCHEDULE" in markdown
     assert "Observed closed-trade midday entries: **0**" in markdown
-    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
-        ledger = list(csv.DictReader(stream))
-    assert len(ledger) == 3 and ledger[1]["mfe_points"] == report.NOT_OBSERVED
+    assert excel_path.suffix == ".xlsx"
+    assert not list(excel_path.parent.glob("*.csv"))
+    book = load_workbook(excel_path)
+    assert len(book.sheetnames) == 16
+    assert len(book["Dashboard"]._charts) == 2
+    assert book["Dashboard"]["A6"].value == 3
+    for column, key in (("G", "gross_pnl"), ("H", "estimated_charges"), ("I", "estimated_net_pnl")):
+        assert Decimal(str(book["Dashboard"][column + "15"].value)) == summary[key]
+    assert book["Trade Ledger"].tables
+    assert book["Trade Ledger"].freeze_panes == "D7"
+    assert book["Trade Ledger"]["A7"].value == datetime(2026, 12, 4, 9, 25)
+    assert book["Trade Ledger"]["N7"].value == 1901.39
+    assert book["Trade Ledger"]["P8"].value == 533
+    assert book["Trade Ledger"]["D7"].data_type == "s"
+    columns = list(data.trades[0].ledger())
+    ledger = [dict(zip(columns, row)) for row in
+              book["Detailed Ledger"].iter_rows(min_row=7, max_row=9, values_only=True)]
+    assert ledger[1]["mfe_points"] == report.NOT_OBSERVED
     assert ledger[1]["broker_net_pnl"] == report.UNVERIFIED
+    assert ledger[0]["estimated_total"] == 98.61
+    assert ledger[0]["quantity"] == 100
+    assert all(cell.data_type != "f" for sheet in book for row in sheet for cell in row)
+    book.close()
     for path in paths:
         assert hashlib.sha256(path.read_bytes()).digest() == before[path]
         assert json.loads(path.read_text())["live_orders_enabled"] is False
@@ -256,6 +277,7 @@ def test_cli_is_credential_free_offline_and_filters_dates(workspaces, tmp_path):
     program = r"""
 import runpy, sys
 from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
 def guard(event, args):
     if event == 'open' and isinstance(args[0], (str, bytes)):
         if Path(args[0]).name in {'.env', '.dhan_token.json'}:
@@ -277,10 +299,84 @@ raise SystemExit(main(['--date','2026-12-04','--index','NIFTY','--output-dir',sy
     )
     assert result.returncode == 0, result.stderr
     assert "STOP_LOSS overshoot" in result.stdout
-    assert len(list(output.glob("*.md"))) == len(list(output.glob("*.csv"))) == 1
-    with next(output.glob("*.csv")).open(encoding="utf-8-sig", newline="") as stream:
-        assert len(list(csv.DictReader(stream))) == 1
+    assert len(list(output.glob("*.md"))) == len(list(output.glob("*.xlsx"))) == 1
+    assert not list(output.glob("*.csv"))
+    assert "Excel:" in result.stdout and "CSV:" not in result.stdout
+    book = load_workbook(next(output.glob("*.xlsx")))
+    assert book["Trade Ledger"].max_row == 7
+    book.close()
     assert path.read_bytes() == before
+
+
+def test_excel_empty_selection_and_unknown_fee_equity_do_not_invent_values(workspaces, tmp_path):
+    _, empty_path = report.export_reports(report.ReportData(), tmp_path, "empty")
+    empty = load_workbook(empty_path)
+    assert len(empty.sheetnames) == 16
+    assert empty["Dashboard"]["A6"].value == empty["Dashboard"]["J6"].value == 0
+    assert empty["Trade Ledger"].max_row == empty["Equity Curve"].max_row == 6
+    assert not empty["Trade Ledger"].tables
+    empty.close()
+    session(workspaces["NIFTY"], "NIFTY", [
+        trade(security_id="old", entry_time="2026-03-31T10:00:00+05:30",
+              exit_time="2026-03-31T10:10:00+05:30"),
+        trade(entry_price="1E+2"),
+    ])
+    data = report.scan_artifacts(workspaces)
+    data.trades[0].sources = ["=1+1"]
+    _, path = report.export_reports(data, tmp_path, "mixed known/unknown fees")
+    book = load_workbook(path)
+    assert len(book.sheetnames) == 16 and len(book["Dashboard"]._charts) == 2
+    assert book["Dashboard"]["J6"].value == report.UNVERIFIED
+    source_column = list(data.trades[0].ledger()).index("source") + 1
+    assert book["Detailed Ledger"].cell(7, source_column).value == "=1+1"
+    assert book["Detailed Ledger"].cell(7, source_column).data_type == "s"
+    assert book["Trade Ledger"]["M7"].value == book["Trade Ledger"]["N7"].value == report.UNVERIFIED
+    assert isinstance(book["Trade Ledger"]["N8"].value, (int, float))
+    assert book["Trade Ledger"]["I8"].value == 100
+    assert book["Trade Ledger"]["I8"].data_type == "n"
+    for row in (8, 9):
+        assert book["Equity Curve"][f"H{row}"].value == report.UNVERIFIED
+        assert book["Equity Curve"][f"J{row}"].value == report.UNVERIFIED
+        assert isinstance(book["Equity Curve"][f"G{row}"].value, (int, float))
+    assert book["Dashboard"]._charts[1].series[1].val.numRef.f.endswith("!$H$7")
+    book.close()
+
+
+def test_cli_reports_missing_excel_dependency_without_csv_fallback(monkeypatch, tmp_path, capsys):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def missing_excel(name, *args, **kwargs):
+        if name.endswith("trade_report_excel"):
+            raise ModuleNotFoundError("openpyxl unavailable", name="openpyxl")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_excel)
+    monkeypatch.setattr(report, "scan_artifacts", lambda **kwargs: report.ReportData())
+    assert report.main(["--output-dir", str(tmp_path)]) == 1
+    assert 'pip install "openpyxl>=3.1.5"' in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reporting launcher")
+def test_batch_sets_location_generates_excel_and_preserves_cli_failure(tmp_path):
+    launcher = Path(report.__file__).resolve().parents[1] / "run_trade_report.bat"
+    output = tmp_path / "reports with spaces"
+    command = f'"{os.environ["COMSPEC"]}" /d /s /c ""{launcher}" --date 1900-01-01 --output-dir "{output}""'
+    completed = subprocess.run(command, cwd=tmp_path, input="\n", capture_output=True,
+                               text=True, timeout=60, check=False)
+    assert completed.returncode == 0, completed.stderr
+    assert "Excel:" in completed.stdout and "index=ALL" in next(output.glob("*.md")).read_text()
+    assert len(list(output.glob("*.xlsx"))) == 1 and not list(output.glob("*.csv"))
+    book = load_workbook(next(output.glob("*.xlsx")))
+    assert len(book.sheetnames) == 16 and book["Dashboard"]["A6"].value == 0
+    book.close()
+    failed = subprocess.run(
+        f'"{os.environ["COMSPEC"]}" /d /s /c ""{launcher}" --unknown-option"',
+        cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert failed.returncode == 2
 
 
 def test_cli_rejects_conflicting_or_reversed_date_filters():

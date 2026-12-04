@@ -1,8 +1,7 @@
-"""Read-only, credential-free analytics for recorded long-option trades."""
+"""Read-only Excel and Markdown analytics for recorded long-option trades."""
 
 import argparse
 import csv
-import io
 import json
 import re
 import sys
@@ -823,29 +822,22 @@ def executive_summary(data: ReportData) -> str:
 
 
 def export_reports(data: ReportData, output: Path, period: str) -> tuple[Path, Path]:
+    if __package__:
+        from .trade_report_excel import build_workbook
+    else:
+        from trade_report_excel import build_workbook
+
     output.mkdir(parents=True, exist_ok=True)
     stem = "trade_report_" + datetime.now(IST).strftime("%Y%m%d_%H%M%S_%f")
-    markdown_path, csv_path = output / (stem + ".md"), output / (stem + ".csv")
+    markdown_path, excel_path = output / (stem + ".md"), output / (stem + ".xlsx")
     records = [trade.ledger() for trade in data.trades]
-    # Keep a useful CSV schema even for an empty selection.
-    columns = list(records[0]) if records else [
-        "entry_time_ist", "exit_time_ist", "index", "security_id", "side", "quantity",
-        "entry_price", "exit_price", "gross_pnl", "estimated_charges", "estimated_net_pnl",
-    ]
-    buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=columns)
-    writer.writeheader()
-    for record in records:
-        writer.writerow({
-            key: ("'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@"))
-                  else NOT_OBSERVED if value is None else value)
-            for key, value in record.items()
-        })
+    markdown = report_markdown(data, period)
+    workbook = build_workbook(markdown, records, period)
+    with excel_path.open("xb") as stream:
+        workbook.save(stream)
     with markdown_path.open("x", encoding="utf-8", newline="\n") as stream:
-        stream.write(report_markdown(data, period))
-    with csv_path.open("x", encoding="utf-8-sig", newline="") as stream:
-        stream.write(buffer.getvalue())
-    return markdown_path, csv_path
+        stream.write(markdown)
+    return markdown_path, excel_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -864,7 +856,13 @@ def main(argv: list[str] | None = None) -> int:
     period = f"{start or 'beginning'} through {end or 'latest'}; index={args.index}"
     try:
         data = scan_artifacts(start=start, end=end, index=args.index)
-        markdown_path, csv_path = export_reports(data, args.output_dir, period)
+        markdown_path, excel_path = export_reports(data, args.output_dir, period)
+    except ModuleNotFoundError as error:
+        if error.name not in {"openpyxl", "et_xmlfile"}:
+            raise
+        print('Excel export requires openpyxl. Run: py -3.13 -m pip install "openpyxl>=3.1.5"',
+              file=sys.stderr)
+        return 1
     except (OSError, ValueError, csv.Error) as error:
         print(f"Report generation failed ({type(error).__name__}): invalid/unavailable input or output. "
               "No source artifacts were modified.",
@@ -873,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
     print(executive_summary(data))
     for note in dict.fromkeys(data.notes):
         print("WARNING: " + note, file=sys.stderr)
-    print(f"Markdown: {markdown_path}\nCSV: {csv_path}")
+    print(f"Excel: {excel_path}\nMarkdown: {markdown_path}")
     return 0
 
 

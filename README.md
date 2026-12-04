@@ -26,11 +26,15 @@ A scalping bot configured by default for BANKNIFTY options using the [DhanHQ v2 
 ## Read-only multi-index trade analytics
 
 Double-click [run_trade_report.bat](run_trade_report.bat) to scan all three
-indexes and generate reports for all recorded history. It sets the working
+indexes and generate a formatted Excel workbook (`.xlsx`) plus Markdown for all
+recorded history. No new CSV reports are exported. It sets the working
 directory automatically and keeps the result window open. Optional CLI filters
 are forwarded, for example `.\run_trade_report.bat --date 2026-12-04`.
 
-Run the standalone reporter from this BANKNIFTY project with Python 3.13:
+The reporter requires Python 3.13 and `openpyxl` (included in `requirements.txt`).
+For a reporting-only installation, run
+`py -3.13 -m pip install "openpyxl>=3.1.5"` once; no bot/API dependencies are needed.
+Run the standalone reporter from this BANKNIFTY project:
 
 ```powershell
 py -3.13 scripts\generate_trade_report.py --date 2026-12-04
@@ -42,9 +46,22 @@ With no date arguments, all recorded history is scanned. Default inputs are the
 BANKNIFTY, NIFTY and SENSEX workspace artifact directories listed in the script.
 Filters use entry date in IST; no credentials/configuration/trading modules are
 imported, no APIs are called, and no workers are started. Source artifacts and
-their `live_orders_enabled` flags are never modified. Timestamped Markdown and
-Excel-compatible UTF-8-BOM CSV files are created exclusively under
+their `live_orders_enabled` flags are never modified. Timestamped Excel and
+Markdown files are created exclusively under
 `artifacts\reports` (already gitignored), or the requested output directory.
+
+Every batch invocation automatically builds the workbook from freshly scanned
+artifacts, without a separate conversion step or CSV intermediate. Existing
+reports are preserved. The 16 tabs include a dashboard with charts, performance,
+fees, diagnosis, re-entries, stop quality, optimization experiments, exit reasons,
+strike/time/hold breakdowns, data quality, two ledgers and an equity curve.
+Excel uses native numeric values and IST datetimes, filters and frozen panes;
+source text is literal rather than executable formulas. Empty filters produce
+header-only ledgers. Missing observations stay `NOT_OBSERVED`, and cumulative
+estimated net/drawdown stays `UNVERIFIED` after any unknown-cost trade.
+Use `.\run_trade_report.bat --date YYYY-MM-DD` for a daily workbook; double-click
+without arguments for all history across all three indexes. Individual trading
+launchers do not run this reporting utility or generate unified workbooks.
 
 The report includes portfolio/per-index gross and estimated net performance,
 fee components, gross realized drawdown/loss streaks, stop overshoot, entry
@@ -321,6 +338,16 @@ For a one-variable paper experiment, set
 `PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20`; entries stop at
 14:20 IST while open-position exits remain active. This is not a profitability
 guarantee and does not change the default.
+
+For a separate opt-in hold experiment, set `MAX_POSITION_HOLD_MINUTES=30` and
+`PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS=2400`. After the base hold, a position
+continues only while its executable bid is strictly above its entry price; it
+exits with `MAX_HOLD` when that is no longer true or at 40 minutes. Stop,
+target and trailing exits remain active. The extension defaults to `0` (off);
+nonzero values must be at least the base hold and at most 2400 seconds.
+The configured session end may be earlier, but never later than 15:00 IST.
+At the deadline the runner attempts to price and close any open paper position;
+an unavailable valid quote can prevent a simulated close and is reported.
 
 `PAPER_LIVE_ITM_STEPS` is a non-negative integer, default `0` (ATM); `1` or `2`
 select shallow ITM contracts in PAPER LIVE DATA only (menu 6/7). Starting at

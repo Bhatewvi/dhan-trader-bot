@@ -8,6 +8,7 @@ if errorlevel 1 (
 )
 
 echo Unified BANKNIFTY, NIFTY and SENSEX trade report
+echo Output: formatted Excel workbook (.xlsx) and Markdown. No CSV export.
 echo Read-only analytics. No trading workers or live orders are started.
 echo.
 py -3.13 "%~dp0scripts\generate_trade_report.py" %*
