@@ -776,7 +776,7 @@ def test_invalid_quotes_cannot_arm_or_exit_a_step_trail(step_trail_bot, invalid)
 
 
 @pytest.mark.parametrize(("current", "force", "reason"), [
-    (NOW + timedelta(minutes=30), None, "MAX_HOLD"),
+    (NOW + timedelta(minutes=40), None, "MAX_HOLD"),
     (NOW.replace(hour=15, minute=0), None, "DAILY_CUTOFF"),
     (NOW, "SESSION_END", "SESSION_END"),
 ])
@@ -1018,24 +1018,25 @@ def window_clock(monkeypatch):
 
 
 def test_default_trading_windows_skip_midday_chop():
-    assert config.DEFAULT_PAPER_LIVE_TRADING_WINDOWS == "09:25-11:30,13:30-15:00"
+    assert config.DEFAULT_PAPER_LIVE_TRADING_WINDOWS == "09:25-11:30,13:30-14:20"
     assert DEFAULT_WINDOWS == (
-        (clock_time(9, 25), clock_time(11, 30)), (clock_time(13, 30), clock_time(15, 0)),
+        (clock_time(9, 25), clock_time(11, 30)), (clock_time(13, 30), clock_time(14, 20)),
     )
 
 
-@pytest.mark.parametrize("hour, minute", [(9, 25), (10, 0), (11, 29), (13, 30), (14, 59)])
+@pytest.mark.parametrize("hour, minute", [(9, 25), (10, 0), (11, 20), (11, 29), (13, 30), (14, 19)])
 def test_entries_allowed_inside_ist_windows(tmp_path, window_clock, hour, minute):
     window_clock[0] = at_ist(hour, minute)
     bot = make_entry_bot(tmp_path)
     bot.maybe_enter(LONG_SIGNAL, window_clock[0])
     assert bot.position is not None
-    assert bot.position["entry_controls"]["trading_windows"] == ["09:25-11:30", "13:30-15:00"]
+    assert bot.position["entry_controls"]["trading_windows"] == ["09:25-11:30", "13:30-14:20"]
     bot.client.place_order.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "hour, minute", [(9, 20), (11, 30), (11, 35), (11, 45), (12, 30), (13, 15), (15, 5)]
+    "hour, minute", [(9, 20), (11, 30), (11, 35), (11, 45), (12, 30), (13, 15),
+                     (13, 29), (14, 20), (14, 59), (15, 5)]
 )
 def test_entries_blocked_outside_windows_without_api_calls(
     tmp_path, window_clock, capsys, hour, minute
@@ -1050,6 +1051,119 @@ def test_entries_blocked_outside_windows_without_api_calls(
     bot.client.quote_data.assert_not_called()
     bot.client.place_order.assert_not_called()
     assert capsys.readouterr().out.count("Entries paused outside entry windows") == 1
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+    ("09:00-15:30", DEFAULT_WINDOWS),
+    ("09:50-10:30,13:45-14:00", (
+        (clock_time(9, 50), clock_time(10, 30)), (clock_time(13, 45), clock_time(14, 0)),
+    )),
+    ("11:30-13:30,14:20-15:30", ()),
+])
+def test_configured_windows_cannot_widen_hard_entry_limits(configured, expected):
+    assert config.limit_paper_entry_windows(config.parse_trading_windows(configured)) == expected
+
+
+@pytest.mark.parametrize("last_gain", [None, 0, -1])
+def test_1120_promising_trade_across_midday_until_reversal_or_40_minutes(
+    tmp_path, monkeypatch, window_clock, last_gain
+):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 20)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 2400)
+    window_clock[0] = at_ist(11, 20)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    bot.position["target"] = bot.position["entry_price"] + 100
+    for now in (at_ist(11, 30), at_ist(11, 40), at_ist(11, 59) + timedelta(seconds=59)):
+        window_clock[0] = now
+        set_exit_bid(bot, 5, now)
+        bot.maybe_exit()
+        assert bot.position is not None
+        bot.maybe_enter(LONG_SIGNAL, now)
+        assert bot.client.option_chain.call_count == 1
+        if last_gain is not None and now == at_ist(11, 40):
+            window_clock[0] += timedelta(seconds=1)
+            set_exit_bid(bot, last_gain, window_clock[0])
+            bot.maybe_exit()
+            break
+    else:
+        window_clock[0] = at_ist(12, 0)
+        set_exit_bid(bot, 5, window_clock[0])
+        bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][0]["exit_reason"] == "MAX_HOLD"
+    assert bot.report["closed_trades"][0]["exit_time"] == window_clock[0].isoformat()
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_promising_hold_defaults(monkeypatch):
+    monkeypatch.delenv("PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", raising=False)
+    assert config._paper_promising_hold_seconds(20) == 2400
+    monkeypatch.setenv("PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", "0")
+    assert config._paper_promising_hold_seconds(20) == 0
+
+
+def test_fresh_config_caps_wide_windows_and_uses_safe_defaults(monkeypatch):
+    for name in ("MAX_POSITION_HOLD_MINUTES", "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS",
+                 "TRADING_MODE", "PAPER_TRADING", "LIVE_TRADING_MODE", "ALLOW_LIVE_ORDERS",
+                 "LIVE_FEED_VALIDATED", "LIVE_ORDER_GUARD_VALIDATED", "EXECUTION_MODE",
+                 "PAPER_END_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.setenv("PAPER_LIVE_TRADING_WINDOWS", "09:00-15:30")
+    program = """
+import sys
+from pathlib import Path
+from types import ModuleType
+auth = ModuleType('auth')
+auth.get_client_id = lambda: 'test-client'
+auth.get_access_token = lambda: 'test-token'
+sys.modules['auth'] = auth
+def audit(event, args):
+    if event == 'open' and isinstance(args[0], (str, bytes)):
+        if Path(args[0]).name in {'.env', '.dhan_token.json'}:
+            raise RuntimeError('credential access forbidden')
+    if event == 'socket.connect':
+        raise RuntimeError('network access forbidden')
+sys.addaudithook(audit)
+import config
+from datetime import time
+assert config.MAX_POSITION_HOLD_MINUTES == 20
+assert config.PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS == 2400
+assert config.PAPER_LIVE_TRADING_WINDOWS == ((time(9, 25), time(11, 30)), (time(13, 30), time(14, 20)))
+assert config.TRADING_MODE == 'PAPER' and config.PAPER_TRADING
+assert not any((config.LIVE_TRADING_MODE, config.ALLOW_LIVE_ORDERS,
+                config.LIVE_FEED_VALIDATED, config.LIVE_ORDER_GUARD_VALIDATED))
+"""
+    result = subprocess.run([sys.executable, "-c", program], cwd=Path(config.__file__).parent,
+                            capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "restricted to the fixed PAPER entry limits" in result.stderr
+
+
+def test_1415_promising_trade_exits_by_1455_with_default_hold(
+    tmp_path, monkeypatch, window_clock
+):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 20)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 2400)
+    window_clock[0] = at_ist(14, 15)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    bot.position["target"] = bot.position["entry_price"] + 100
+    for now in (at_ist(14, 20), at_ist(14, 35), at_ist(14, 54)):
+        window_clock[0] = now
+        set_exit_bid(bot, 5, now)
+        bot.maybe_exit()
+        assert bot.position is not None
+    window_clock[0] = at_ist(14, 55)
+    set_exit_bid(bot, 5, window_clock[0])
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == "MAX_HOLD"
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
 
 
 def test_pause_notice_prints_once_per_blocked_period(tmp_path, window_clock, capsys):
@@ -1178,7 +1292,7 @@ def test_1420_window_keeps_exits_active_until_1500(tmp_path, monkeypatch, window
     monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
     monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 600)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 0)
-    window_clock[0] = at_ist(14, 19)
+    window_clock[0] = at_ist(14, 15)
     bot = make_entry_bot(tmp_path)
     bot.maybe_enter(LONG_SIGNAL, window_clock[0])
     assert bot.position is not None
@@ -1242,7 +1356,7 @@ def test_invalid_trading_windows_fail_closed(value):
 
 
 def test_trading_windows_tolerate_spaces_and_keep_live_guards_off():
-    assert config.parse_trading_windows(" 09:25-11:30 , 13:30-15:00 ") == DEFAULT_WINDOWS
+    assert config.parse_trading_windows(" 09:25-11:30 , 13:30-14:20 ") == DEFAULT_WINDOWS
     assert config.parse_trading_windows("09:25-11:30,11:30-12:00")[1][0] == clock_time(11, 30)
     assert config.LIVE_TRADING_MODE is False
     assert config.ALLOW_LIVE_ORDERS is False
