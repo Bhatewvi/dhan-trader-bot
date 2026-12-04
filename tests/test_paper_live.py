@@ -1554,7 +1554,7 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     assert bot.position is None
 
 
-@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "prompt"])
+@pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "prompt", "http400"])
 def test_startup_recovers_rejected_token_or_exits_safely(
     tmp_path, monkeypatch, capsys, recovery
 ):
@@ -1575,6 +1575,12 @@ def test_startup_recovers_rejected_token_or_exits_safely(
         ExpiredTokenError("rejected"),
         {"dhanClientId": "client"},
     ])
+    if recovery == "http400":
+        profile = auth.verify_profile
+        monkeypatch.setattr(auth, "_http_json", Mock(side_effect=[
+            (400, {"errorCode": "DH-906", "errorMessage": "Invalid Token"}),
+            (200, {"dhanClientId": "client"}),
+        ]))
     fresh = DhanCredentials("client", "fresh-token")
     generate = Mock(return_value=fresh)
     if recovery == "missing_totp":
@@ -1635,7 +1641,10 @@ def test_startup_recovers_rejected_token_or_exits_safely(
         used_context = client_factory.call_args.args[0]
         assert used_context.get_client_id() == "client"
         assert used_context.get_access_token() == "fresh-token"
-        assert profile.call_args.args == ("client", "fresh-token")
+        if recovery == "http400":
+            assert auth._http_json.call_count == 2
+        else:
+            assert profile.call_args.args == ("client", "fresh-token")
         bot.client.place_order.assert_not_called()
     output = capsys.readouterr().out
     assert "old-token" not in output

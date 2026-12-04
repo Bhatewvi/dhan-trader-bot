@@ -509,6 +509,9 @@ successful login is saved and the paper session continues without restarting.
 Non-interactive runs never prompt and fail with login instructions if automatic
 login fails. A genuinely expired token needs a fresh login; `--renew` cannot
 revive it. This recovery never places orders.
+Profile responses reporting an invalid or expired token, including HTTP 400,
+also trigger this recovery. Other profile failures show a safe HTTP status and
+recognized error code; they do not bypass verification or expose response bodies.
 
 For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 `DHAN_TOTP_SECRET` locally. The secret generates a fresh code on every attempt

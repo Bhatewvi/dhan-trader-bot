@@ -25,6 +25,7 @@ import base64
 import hmac
 import hashlib
 import random
+import re
 import struct
 import tempfile
 import threading
@@ -308,13 +309,17 @@ def _http_json(
             raw = response.read()
     except HTTPError as error:
         status = error.code
-        raw = b"{}"
+        try:
+            with error:
+                raw = error.read(65536)
+        except (TimeoutError, OSError) as read_error:
+            raise TransientAuthError("Dhan authentication response could not be read") from read_error
     except (URLError, TimeoutError, OSError) as error:
         raise TransientAuthError("Dhan authentication network request failed") from error
 
     try:
         parsed = json.loads(raw.decode("utf-8")) if raw else {}
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         parsed = {}
     return status, parsed if isinstance(parsed, dict) else {"data": parsed}
 
@@ -380,13 +385,24 @@ def verify_profile(client_id: str, access_token: str) -> dict:
         },
     )
     if status >= 400:
-        if status in {401, 403}:
+        if status in {401, 403} or (
+            status == 400 and (
+                parsed.get("errorCode") == "DH-901" or _response_mentions_expired(parsed)
+            )
+        ):
             raise ExpiredTokenError(
                 "Dhan rejected the token during profile verification; re-authenticate"
             )
         if status == 429 or status >= 500:
             raise TransientAuthError("Dhan profile verification is temporarily unavailable")
-        raise NonRetryableAuthError("Dhan profile verification failed")
+        code = parsed.get("errorCode")
+        code_suffix = (
+            f", {code}" if isinstance(code, str)
+            and re.fullmatch(r"DH-\d{3}|8\d{2}", code) else ""
+        )
+        raise NonRetryableAuthError(
+            f"Dhan profile verification failed (HTTP {status}{code_suffix})"
+        )
     return parsed
 
 

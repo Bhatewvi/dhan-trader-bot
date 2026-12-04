@@ -1,8 +1,10 @@
 import base64
+import io
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from urllib.error import HTTPError
 from unittest.mock import Mock
 
 import pytest
@@ -128,6 +130,41 @@ def test_renewal_401_is_expired_not_transient(monkeypatch):
         lambda *args, **kwargs: (401, {"error": "expired"}),
     )
     with pytest.raises(auth.ExpiredTokenError):
+        auth.renew_active_token(credentials, now=now)
+
+
+@pytest.mark.parametrize(("body", "error_type", "message"), [
+    (b'{"errorCode":"DH-906","errorMessage":"Invalid Token"}',
+     auth.ExpiredTokenError, "re-authenticate"),
+    (b'{"errorCode":"DH-901"}', auth.ExpiredTokenError, "re-authenticate"),
+    (b'{"errorCode":"DH-906","errorMessage":"private data"}',
+     auth.NonRetryableAuthError, "HTTP 400"),
+    (b"\xff", auth.NonRetryableAuthError, "HTTP 400"),
+])
+def test_profile_http_400_classifies_token_rejection_without_leaking_details(
+    monkeypatch, body, error_type, message
+):
+    def reject(request, timeout):
+        raise HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(auth, "urlopen", reject)
+    with pytest.raises(error_type, match=message) as caught:
+        auth.verify_profile("client", "private-token")
+    assert "private" not in str(caught.value)
+
+
+def test_renewal_detects_http_400_invalid_token_response(monkeypatch):
+    now = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    credentials = auth.DhanCredentials("client", _jwt(now + timedelta(hours=1)))
+
+    def reject(request, timeout):
+        raise HTTPError(
+            request.full_url, 400, "Bad Request", {},
+            io.BytesIO(b'{"errorCode":"DH-906","errorMessage":"Invalid Token"}'),
+        )
+
+    monkeypatch.setattr(auth, "urlopen", reject)
+    with pytest.raises(auth.ExpiredTokenError, match="expired or invalid"):
         auth.renew_active_token(credentials, now=now)
 
 
