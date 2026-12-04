@@ -388,6 +388,18 @@ NO_TRADE_MIDDAY_END = os.getenv("NO_TRADE_MIDDAY_END", "")
 TRAILING_STOP_ENABLED = _env_bool("TRAILING_STOP_ENABLED", True)
 MAX_POSITION_HOLD_MINUTES = _env_int("MAX_POSITION_HOLD_MINUTES", 30)
 
+def _paper_promising_hold_seconds(base_minutes):
+    name = "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS"
+    seconds = _paper_nonnegative(name, integer=True)
+    if seconds > 2400 or (seconds and seconds < base_minutes * 60):
+        raise ValueError(f"{name} must be 0 or between the base hold and 2400 seconds")
+    return seconds
+
+
+PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS = _paper_promising_hold_seconds(
+    MAX_POSITION_HOLD_MINUTES
+)
+
 # Skip first N minutes after market open (high volatility)
 SKIP_MINUTES_AFTER_OPEN = 5
 

@@ -272,6 +272,16 @@ For a one-variable paper experiment, set
 14:20 IST while open-position exits remain active. This is not a profitability
 guarantee and does not change the default.
 
+For a separate opt-in hold experiment, set `MAX_POSITION_HOLD_MINUTES=30` and
+`PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS=2400`. After the base hold, a position
+continues only while its executable bid is strictly above its entry price; it
+exits with `MAX_HOLD` when that is no longer true or at 40 minutes. Stop,
+target and trailing exits remain active. The extension defaults to `0` (off);
+nonzero values must be at least the base hold and at most 2400 seconds.
+The configured session end may be earlier, but never later than 15:00 IST.
+At the deadline the runner attempts to price and close any open paper position;
+an unavailable valid quote can prevent a simulated close and is reported.
+
 Zero disables each numeric filter. The cooldown applies to the same contract
 after a stop; the consecutive gross-loss cap stops further entries for the
 session once reached. Both use the saved trade history after resume. Spread

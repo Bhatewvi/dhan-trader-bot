@@ -1099,6 +1099,103 @@ def test_open_position_exits_normally_during_midday_lull(
     bot.client.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize(("setting", "held_seconds", "gain", "reason"), [
+    (0, 1800, 5, "MAX_HOLD"),
+    (2400, 1799, -1, None),
+    (2400, 1800, 0, "MAX_HOLD"),
+    (2400, 1800, 5, None),
+    (2400, 2399, 5, None),
+    (2400, 2400, 5, "MAX_HOLD"),
+])
+def test_promising_hold_boundaries(
+    tmp_path, monkeypatch, window_clock, setting, held_seconds, gain, reason
+):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 30)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", setting)
+    window_clock[0] = at_ist(10, 0)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    bot.position["target"] = bot.position["entry_price"] + 100
+    window_clock[0] += timedelta(seconds=held_seconds)
+    set_exit_bid(bot, gain, window_clock[0])
+    bot.maybe_exit()
+    assert (bot.report["closed_trades"][0]["exit_reason"] if reason else None) == reason
+    assert (bot.position is None) == (reason is not None)
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_extended_hold_ends_when_bid_stops_being_profitable(tmp_path, monkeypatch, window_clock):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 30)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 2400)
+    window_clock[0] = at_ist(10, 0)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    window_clock[0] += timedelta(minutes=30)
+    set_exit_bid(bot, 5, window_clock[0])
+    bot.maybe_exit()
+    assert bot.position is not None
+    window_clock[0] += timedelta(seconds=1)
+    set_exit_bid(bot, 0, window_clock[0])
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == "MAX_HOLD"
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["STOP_LOSS", "TARGET", "TRAILING_STOP"])
+def test_protective_exits_during_promising_extension(tmp_path, monkeypatch, window_clock, reason):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 30)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 2400)
+    window_clock[0] = at_ist(10, 0)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    entry = bot.position["entry_price"]
+    bot.position["stop_loss"] = entry - 10
+    if "initial_stop_loss" in bot.position:
+        bot.position["initial_stop_loss"] = entry - 10
+    bot.position["target"] = entry + 50
+    if reason == "TRAILING_STOP":
+        bot.position["step_trail"]["stop_price"] = entry + 6
+        monkeypatch.setattr(bot, "update_step_trail", Mock())
+    window_clock[0] += timedelta(minutes=31)
+    set_exit_bid(bot, {"STOP_LOSS": -10, "TARGET": 50, "TRAILING_STOP": 5}[reason], window_clock[0])
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == reason
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "1800.5", "1799", "2401"])
+def test_promising_hold_setting_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", value)
+    with pytest.raises(ValueError, match="PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS"):
+        config._paper_promising_hold_seconds(30)
+
+
+def test_1420_window_keeps_exits_active_until_1500(tmp_path, monkeypatch, window_clock):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRADING_WINDOWS",
+                        config.parse_trading_windows("09:25-11:30,13:30-14:20"))
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:30")
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 600)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 0)
+    window_clock[0] = at_ist(14, 19)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is not None
+    for hour, minute in [(11, 30), (13, 29), (14, 20), (14, 59), (15, 0)]:
+        assert not bot.entry_window_open(at_ist(hour, minute))
+    window_clock[0] = at_ist(14, 59)
+    set_exit_bid(bot, 5, window_clock[0])
+    bot.maybe_exit()
+    assert bot.position is not None
+    window_clock[0] = at_ist(15, 0)
+    set_exit_bid(bot, 5, window_clock[0])
+    bot.maybe_exit("SESSION_END")
+    assert bot.report["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
 def test_opt_in_1420_cutoff_blocks_entries_but_not_protective_exit(
     tmp_path, monkeypatch, window_clock
 ):
