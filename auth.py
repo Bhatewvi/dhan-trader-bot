@@ -17,6 +17,7 @@ Usage:
 """
 
 import json
+import getpass
 import os
 import sys
 import webbrowser
@@ -34,6 +35,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 try:
@@ -396,7 +398,7 @@ def generate_fresh_token(
     """Generate a fresh access token via TOTP and verify it with profile."""
     client_id = (client_id or os.getenv("DHAN_CLIENT_ID", "")).strip()
     pin = (pin or os.getenv("DHAN_PIN", "")).strip()
-    code = (totp_code or os.getenv("DHAN_TOTP_CODE", "")).strip()
+    code = (totp_code or "").strip()
     secret = os.getenv("DHAN_TOTP_SECRET", "").strip()
 
     if not client_id or not pin:
@@ -405,20 +407,22 @@ def generate_fresh_token(
         )
     if not code and secret:
         code = _totp_code(secret)
+    if not code:
+        code = os.getenv("DHAN_TOTP_CODE", "").strip()
     if not code or len(code) != 6 or not code.isdigit():
         raise NonRetryableAuthError(
             "A 6-digit DHAN_TOTP_CODE is required for TOTP refresh"
         )
 
     auth_url = os.getenv("DHAN_AUTH_BASE_URL", "https://auth.dhan.co").rstrip("/")
+    query = urlencode({
+        "dhanClientId": client_id,
+        "pin": pin,
+        "totp": code,
+    })
     status, parsed = _http_json(
         "POST",
-        auth_url + GENERATE_TOKEN_URL,
-        payload={
-            "dhanClientId": client_id,
-            "pin": pin,
-            "totp": code,
-        },
+        auth_url + GENERATE_TOKEN_URL + "?" + query,
     )
     if status >= 400:
         if status in {401, 403}:
@@ -427,7 +431,7 @@ def generate_fresh_token(
             )
         if status == 429 or status >= 500:
             raise TransientAuthError("Dhan token generation is temporarily unavailable")
-        raise NonRetryableAuthError("Dhan rejected TOTP token generation")
+        raise NonRetryableAuthError(f"Dhan rejected TOTP token generation (HTTP {status})")
 
     access_token, expiry = _extract_token_response(parsed)
     verify_profile(client_id, access_token)
@@ -439,6 +443,33 @@ def generate_fresh_token(
     save_credentials(credentials)
     update_env_token(access_token)
     return credentials
+
+
+def recover_access_token(
+    client_id: str, interactive: bool = False,
+) -> DhanCredentials:
+    """Try configured TOTP credentials, then offer bounded secure console login."""
+    try:
+        return generate_fresh_token(client_id=client_id)
+    except (ExpiredTokenError, NonRetryableAuthError):
+        if not interactive:
+            raise
+        print("Automatic login unavailable or rejected. Enter fresh Dhan login details here.")
+
+    for attempt in range(3):
+        try:
+            pin = getpass.getpass("Dhan PIN (hidden): ").strip()
+            code = getpass.getpass("Current TOTP from authenticator (hidden): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise NonRetryableAuthError("Dhan login cancelled") from None
+        if not pin or len(code) != 6 or not code.isdigit():
+            print("A PIN and a current six-digit TOTP are required.")
+            continue
+        try:
+            return generate_fresh_token(client_id=client_id, pin=pin, totp_code=code)
+        except (ExpiredTokenError, NonRetryableAuthError):
+            print(f"Dhan rejected the login (attempt {attempt + 1}/3). Check PIN and current TOTP.")
+    raise NonRetryableAuthError("Dhan login could not be completed after three attempts")
 
 
 def renew_active_token(
