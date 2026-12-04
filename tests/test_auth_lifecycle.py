@@ -2,6 +2,8 @@ import base64
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import Mock
 
 import pytest
 
@@ -149,7 +151,7 @@ def test_totp_generation_and_profile(monkeypatch):
 
     def fake_http(method, url, headers=None, payload=None, timeout=10):
         seen.append((method, url, payload))
-        if url.endswith("/app/generateAccessToken"):
+        if urlsplit(url).path == "/app/generateAccessToken":
             return 200, {"accessToken": new_token, "expiryTime": "12h"}
         if url.endswith("/v2/profile"):
             return 200, {"status": "success"}
@@ -165,12 +167,66 @@ def test_totp_generation_and_profile(monkeypatch):
         totp_code="654321",
     )
     assert credentials.access_token == new_token
-    assert seen[0][0:2] == ("POST", "https://auth.dhan.co/app/generateAccessToken")
-    assert seen[0][2] == {
-        "dhanClientId": "client",
-        "pin": "123456",
-        "totp": "654321",
+    assert seen[0][0] == "POST"
+    assert urlsplit(seen[0][1]).path == "/app/generateAccessToken"
+    assert parse_qs(urlsplit(seen[0][1]).query) == {
+        "dhanClientId": ["client"],
+        "pin": ["123456"],
+        "totp": ["654321"],
     }
+    assert seen[0][2] is None
+
+
+@pytest.mark.parametrize("explicit_code", [None, "012345"])
+def test_totp_request_uses_fresh_secret_or_explicit_code(monkeypatch, explicit_code):
+    seen = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def getcode(self):
+            return self.status
+
+        def read(self):
+            return b'{"accessToken":"new-token"}'
+
+    monkeypatch.setattr(auth, "urlopen", lambda request, timeout: seen.append(request) or Response())
+    monkeypatch.setattr(auth, "verify_profile", lambda *_: {})
+    monkeypatch.setattr(auth, "save_credentials", lambda _: None)
+    monkeypatch.setattr(auth, "update_env_token", lambda _: None)
+    monkeypatch.setattr(auth, "_totp_code", lambda _: "654321")
+    monkeypatch.setenv("DHAN_TOTP_SECRET", "test-secret")
+    monkeypatch.setenv("DHAN_TOTP_CODE", "111111")
+    auth.generate_fresh_token("client+id", "12&345", explicit_code)
+    assert seen[0].method == "POST"
+    assert seen[0].data is None
+    assert parse_qs(urlsplit(seen[0].full_url).query) == {
+        "dhanClientId": ["client+id"], "pin": ["12&345"],
+        "totp": [explicit_code or "654321"],
+    }
+
+
+@pytest.mark.parametrize("failure", ["rejected", "cancelled", "transient"])
+def test_console_login_is_bounded_and_preserves_transient_errors(monkeypatch, failure):
+    generate = Mock(side_effect=auth.NonRetryableAuthError("private rejection"))
+    prompts = Mock(return_value="123456")
+    if failure == "cancelled":
+        prompts.side_effect = EOFError
+    elif failure == "transient":
+        generate.side_effect = auth.TransientAuthError("temporary")
+    monkeypatch.setattr(auth, "generate_fresh_token", generate)
+    monkeypatch.setattr(auth.getpass, "getpass", prompts)
+    error = auth.TransientAuthError if failure == "transient" else auth.NonRetryableAuthError
+    with pytest.raises(error):
+        auth.recover_access_token("client", interactive=True)
+    assert generate.call_count == (4 if failure == "rejected" else 1)
+    assert prompts.call_count == {"rejected": 6, "cancelled": 1, "transient": 0}[failure]
 
 
 def test_single_flight_prevents_duplicate_expiring_refresh(monkeypatch):

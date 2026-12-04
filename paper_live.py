@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -23,9 +24,8 @@ from dhanhq.dhan_http import DhanHTTP
 from auth import (
     AuthError,
     ExpiredTokenError,
-    NonRetryableAuthError,
     TransientAuthError,
-    generate_fresh_token,
+    recover_access_token,
     redact_sensitive,
     verify_profile,
 )
@@ -1179,16 +1179,10 @@ def main():
                 try:
                     profile = verify_profile(context.get_client_id(), context.get_access_token())
                 except ExpiredTokenError:
-                    if not os.getenv("DHAN_PIN", "").strip() or not (
-                        os.getenv("DHAN_TOTP_CODE", "").strip()
-                        or os.getenv("DHAN_TOTP_SECRET", "").strip()
-                    ):
-                        raise NonRetryableAuthError(
-                            "Automatic re-authentication requires DHAN_PIN and "
-                            "DHAN_TOTP_SECRET or a current DHAN_TOTP_CODE"
-                        ) from None
                     print("Dhan rejected the saved token; re-authenticating with PIN/TOTP", flush=True)
-                    credentials = generate_fresh_token(client_id=context.get_client_id())
+                    credentials = recover_access_token(
+                        context.get_client_id(), interactive=sys.stdin.isatty(),
+                    )
                     context = DhanContext(credentials.client_id, credentials.access_token)
                     profile = verify_profile(context.get_client_id(), context.get_access_token())
                 if str(profile.get("dhanClientId", "")) != context.get_client_id():
