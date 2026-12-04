@@ -23,6 +23,99 @@ A scalping bot configured by default for BANKNIFTY options using the [DhanHQ v2 
 - **Paper Trading Mode** - Test strategies without risking real money
 - **Rate Limit Handling** - Throttles order, quote, and option-chain requests
 
+## Read-only multi-index trade analytics
+
+Double-click [run_trade_report.bat](run_trade_report.bat) to scan all three
+indexes and generate reports for all recorded history. It sets the working
+directory automatically and keeps the result window open. Optional CLI filters
+are forwarded, for example `.\run_trade_report.bat --date 2026-12-04`.
+
+Run the standalone reporter from this BANKNIFTY project with Python 3.13:
+
+```powershell
+py -3.13 scripts\generate_trade_report.py --date 2026-12-04
+py -3.13 scripts\generate_trade_report.py --start-date 2026-12-01 --end-date 2026-12-04 --index NIFTY
+py -3.13 scripts\generate_trade_report.py --index ALL --output-dir artifacts\reports
+```
+
+With no date arguments, all recorded history is scanned. Default inputs are the
+BANKNIFTY, NIFTY and SENSEX workspace artifact directories listed in the script.
+Filters use entry date in IST; no credentials/configuration/trading modules are
+imported, no APIs are called, and no workers are started. Source artifacts and
+their `live_orders_enabled` flags are never modified. Timestamped Markdown and
+Excel-compatible UTF-8-BOM CSV files are created exclusively under
+`artifacts\reports` (already gitignored), or the requested output directory.
+
+The report includes portfolio/per-index gross and estimated net performance,
+fee components, gross realized drawdown/loss streaks, stop overshoot, entry
+spreads, ITM/ATM, session/hold buckets, observation coverage and a combined
+chronological closed-trade ledger. JSON session ledgers and trade-level CSVs
+are accepted; aggregate research results are not fills. Identical copied rows
+are deduplicated by recorded index, security ID, timestamps, quantity and
+prices. Index attribution comes only from trade/session metadata or an explicit
+index artifact subfolder, never the containing workspace name. Unidentifiable
+legacy records and malformed rows are explicitly listed as excluded.
+
+`ESTIMATED_DHAN_2026_SCHEDULE` implements the requested, **user-supplied** April
+2026+ schedule: INR 40 round-trip brokerage; 0.15% sell-premium STT; exchange
+0.03503% NSE / 0.00325% BSE on both legs; SEBI 0.0001% both legs; 0.003%
+buy-side stamp; 18% GST on brokerage + exchange + SEBI. Decimal half-up rounding
+uses whole rupees for STT/stamp and paise for exchange, SEBI and GST. GST uses
+the rounded taxable components; total charges sum those displayed components.
+These rates/assumed two orders are not broker-contract-note verification.
+Earlier-than-April trades have fee estimates marked `UNVERIFIED`.
+
+Broker fees/net remain `UNVERIFIED` unless the input explicitly records
+`broker_confirmed=true` or `fee_status`/`fees.status=BROKER_CONFIRMED`; raw reported
+net is retained separately. Estimated net is always a separate comparative
+calculation. Missing MFE/MAE and indicators are `NOT_OBSERVED`, not reconstructed
+from quotes or trailing peaks. Nominal stop distance is taken only from recorded
+`entry_controls.stop_points`, `stop_loss_points` or `initial_stop_loss`, never a
+possibly mutated legacy `stop_loss` or current `.env`.
+
+Wins/losses, profit factor, expectancy, realized drawdown and consecutive losses
+are gross-based, with estimated net expectancy also supplied. Drawdown and
+streaks use exit chronology starting at zero equity. Session windows are
+start-inclusive/end-exclusive; hold buckets are <15, [15,30), [30,45), [45,60],
+and >60 minutes. Open positions are counted as a data limitation, never priced
+or included in realized results. Rejection logs, when present and attributable,
+are summarized separately and never converted into fills. Incomplete log records
+are flagged `UNVERIFIED` without hiding later complete events.
+
+The test bootstrap disables real `.env` loading and redirects the token cache
+before collection, so report/full-suite validation does not load real credentials.
+
+### Loss diagnosis and opt-in PAPER experiments
+
+Reports include **Loss Root-Cause & Optimization Diagnosis**: fee-consumed gross
+winners, fee/payoff breakeven, stop overshoot, same-index/same-strike re-entries,
+session losses and descriptive spread/LTT-age associations. Overshoot is already
+inside gross losses; overlapping subsets must not be added as independent costs.
+Missing tick-level latency, depth-update times and matched rejection/request
+traces remain `NOT_OBSERVED` / `UNVERIFIED`. No causal or profit guarantee is made.
+
+All three projects support these optional controls; none is enabled by this audit:
+
+| Control | Default | Scope |
+| --- | --- | --- |
+| `PAPER_LIVE_LOSS_COOLDOWN_SECONDS` | `0` | Pause any new entry in this index after a gross loss, including different strikes; persisted history survives resume. |
+| `PAPER_LIVE_MAX_SPREAD_POINTS` | `0` | Absolute entry spread cap; both enabled point and bps caps must pass. Never blocks protective sells. |
+| `PAPER_LIVE_EXIT_PRIORITY` | `false` | Skip chart REST requests while holding; prioritize existing protective quotes without bypassing global pacing or quote validation. |
+| `PAPER_LIVE_ITM_STEPS` | `0` | Existing ATM baseline; positive steps select lower CE/higher PE available strikes. At chain boundaries steps clamp, but the result must be ITM. |
+
+Existing same-contract stop cooldown, consecutive-loss limit, `MAX_DAILY_LOSS`,
+stop-losses and entry windows remain intact. Caps are per workspace/index, not
+an account-wide portfolio loss circuit breaker. Entry windows never gate exits.
+New simulated entries record actual signal close/EMA9/VWAP/RSI and control
+settings; historical missing indicators are not backfilled.
+
+Candidate **PAPER-only, out-of-sample** comparisons: loss cooldown 600/900 seconds,
+consecutive-loss limit 2, windows `09:25-11:30,13:30-14:20`, ATM versus ITM 1/2,
+and bps caps 15/25/40 or point caps 0.5/1/2. Test one change at a time against the
+unchanged baseline across multiple days, including skipped winners and fees.
+These are experiments, not calibrated profitable settings. No actual `.env`
+files, guards or workers are changed automatically.
+
 ## 🏗️ Architecture
 
 ```

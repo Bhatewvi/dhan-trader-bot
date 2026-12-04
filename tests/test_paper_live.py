@@ -104,6 +104,9 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_STOP_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", False)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
@@ -180,6 +183,49 @@ def test_exit_requires_only_sell_side_depth_for_full_quantity():
     assert bid == 100
     with pytest.raises(ValueError, match="liquidity"):
         executable_quote(payload, "123", 60, NOW, "buy")
+
+
+def test_point_spread_cap_is_inclusive_and_never_blocks_exits(monkeypatch):
+    payload = quote(NOW, bid=100, ask=101)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 1)
+    executable_quote(payload, "123", 60, NOW, "buy")
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0.99)
+    with pytest.raises(paper_live.QuoteRejection, match="point limit") as error:
+        executable_quote(payload, "123", 60, NOW, "buy")
+    assert error.value.reason == "SPREAD_POINTS_LIMIT"
+    executable_quote(payload, "123", 60, NOW, "sell")
+
+
+def test_index_loss_cooldown_blocks_before_api_and_survives_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 600)
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.report["closed_trades"] = [{
+        "security_id": "other-strike", "gross_pnl": -5, "exit_reason": "MAX_HOLD",
+        "exit_time": (NOW - timedelta(seconds=599)).isoformat(),
+    }]
+    bot.persist()
+    resumed = PaperLive(bot.client, bot.master, "2", bot.report_path, json.loads(bot.report_path.read_text()))
+    assert resumed.loss_cooling_down(NOW)
+    resumed.maybe_enter(LONG_SIGNAL, NOW)
+    bot.client.expiry_list.assert_not_called()
+    bot.client.option_chain.assert_not_called()
+    assert not resumed.loss_cooling_down(NOW + timedelta(seconds=1))
+    resumed.report["closed_trades"][0]["exit_time"] = (NOW + timedelta(seconds=1)).isoformat()
+    with pytest.raises(ValueError, match="loss exit time"):
+        resumed.loss_cooling_down(NOW)
+
+
+def test_exit_priority_avoids_chart_calls_but_preserves_stops(step_trail_bot, monkeypatch):
+    bot = step_trail_bot
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0.01)
+    bot.client.intraday_minute_data.reset_mock()
+    bot.candles(NOW)
+    bot.client.intraday_minute_data.assert_not_called()
+    set_exit_bid(bot, -paper_live.STOP_LOSS_POINTS - 1)
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "STOP_LOSS"
 
 
 def test_spread_filter_applies_to_entries_not_protective_exits(monkeypatch):
@@ -386,6 +432,8 @@ def test_quote_rejection_logs_are_throttled_but_each_quote_still_rejected(
     ("PAPER_LIVE_STOP_COOLDOWN_SECONDS", "-1", True),
     ("PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", "1.5", True),
     ("PAPER_LIVE_MAX_SPREAD_BPS", "nan", False),
+    ("PAPER_LIVE_MAX_SPREAD_POINTS", "-1", False),
+    ("PAPER_LIVE_LOSS_COOLDOWN_SECONDS", "1.5", True),
 ])
 def test_new_numeric_settings_reject_invalid_values(monkeypatch, name, value, integer):
     monkeypatch.setenv(name, value)
@@ -899,7 +947,7 @@ def test_entry_window_is_start_inclusive_and_end_exclusive(tmp_path, monkeypatch
 
 
 def test_entry_window_is_rechecked_after_quote(tmp_path, monkeypatch):
-    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json", index_security_id="25")
     bot.request_data = Mock(side_effect=[
         {"data": ["2099-12-29"]},
         {"data": {"last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}}}},
@@ -1093,7 +1141,7 @@ def test_stopped_contract_is_not_reentered_during_cooldown(tmp_path, monkeypatch
     client.option_chain.return_value = {"status": "success", "data": {"data": {
         "last_price": 64000, "oc": {"64000": {"ce": {"security_id": 123}}},
     }}}
-    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
+    bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json", index_security_id="25")
     bot.report["closed_trades"] = [{
         "security_id": "123", "gross_pnl": -1, "exit_reason": "STOP_LOSS",
         "exit_time": (datetime.now(IST) - timedelta(seconds=1)).isoformat(),

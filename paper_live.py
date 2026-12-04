@@ -48,6 +48,9 @@ from config import (
     PAPER_LIVE_ITM_STEPS,
     PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
     PAPER_LIVE_MAX_SPREAD_BPS,
+    PAPER_LIVE_MAX_SPREAD_POINTS,
+    PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
+    PAPER_LIVE_EXIT_PRIORITY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
@@ -519,6 +522,7 @@ def quote_rejection_context(
         "spread_points": spread_points,
         "spread_bps": spread_bps,
         "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+        "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
     }
 
 
@@ -614,6 +618,12 @@ def executable_quote(
         raise QuoteRejection(
             "SPREAD_LIMIT",
             f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
+            quote_rejection_context(item, security_id, side, now, trade_time),
+        )
+    if (side == "buy" and PAPER_LIVE_MAX_SPREAD_POINTS
+            and Decimal(str(best_ask)) - Decimal(str(best_bid)) > Decimal(str(PAPER_LIVE_MAX_SPREAD_POINTS))):
+        raise QuoteRejection(
+            "SPREAD_POINTS_LIMIT", "Option entry spread exceeds configured point limit",
             quote_rejection_context(item, security_id, side, now, trade_time),
         )
     if details is not None:
@@ -1100,6 +1110,20 @@ class PaperLive:
                 return True
         return False
 
+    def loss_cooling_down(self, now):
+        if not PAPER_LIVE_LOSS_COOLDOWN_SECONDS:
+            return False
+        for trade in reversed(self.report["closed_trades"]):
+            pnl = trade["gross_pnl"]
+            if not isinstance(pnl, (int, float)) or not math.isfinite(pnl):
+                raise ValueError("Invalid gross P&L in paper trade history")
+            if pnl < 0:
+                exited = datetime.fromisoformat(trade["exit_time"])
+                if exited.tzinfo is None or exited > now:
+                    raise ValueError("Invalid loss exit time in paper trade history")
+                return (now - exited).total_seconds() < PAPER_LIVE_LOSS_COOLDOWN_SECONDS
+        return False
+
     def contract_cooling_down(self, security_id, now):
         if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
             return False
@@ -1121,7 +1145,7 @@ class PaperLive:
         if not self.entry_window_open(entry_check_now):
             self.entry_pause_notice(entry_check_now)
             return
-        if self.loss_limit_reached():
+        if self.loss_limit_reached() or self.loss_cooling_down(entry_check_now):
             return
         side = signal_side(indicators)
         if side is None:
@@ -1218,11 +1242,15 @@ class PaperLive:
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
+            "entry_indicators": {key: float(indicators[key]) for key in ("close", "ema_9", "vwap", "rsi")},
             "strike_selection": selection,
             "entry_controls": {
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
                 "max_consecutive_losses": PAPER_LIVE_MAX_CONSECUTIVE_LOSSES,
                 "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
+                "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
+                "loss_cooldown_seconds": PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
+                "exit_priority": PAPER_LIVE_EXIT_PRIORITY,
                 "entry_start_time": (
                     PAPER_LIVE_ENTRY_START_TIME.isoformat(timespec="minutes")
                     if PAPER_LIVE_ENTRY_START_TIME is not None else None
@@ -1303,6 +1331,8 @@ class PaperLive:
         print(f"PAPER exit: {reason}, bid {bid:.2f}, gross P&L {pnl:+.2f}", flush=True)
 
     def candles(self, now):
+        if PAPER_LIVE_EXIT_PRIORITY and self.position:
+            return
         today = now.date()
         data = self.request_data("data", self.client.intraday_minute_data,
             self.future, "NSE_FNO", "FUTIDX", today.isoformat(),

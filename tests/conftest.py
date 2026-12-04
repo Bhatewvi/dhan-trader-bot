@@ -8,7 +8,22 @@ LOG_FILE environment variable still wins.
 
 import os
 import tempfile
+from pathlib import Path
 import pytest
+
+
+# Isolate credentials before test collection imports application configuration.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+for _name in ("DHAN_ACCESS_TOKEN", "DHAN_CLIENT_ID", "DHAN_PIN", "DHAN_TOTP_CODE", "DHAN_TOTP_SECRET"):
+    os.environ.pop(_name, None)
+_credential_directory = tempfile.TemporaryDirectory(prefix="dhan-test-credentials-")
+import auth
+
+auth.TOKEN_FILE = Path(_credential_directory.name) / ".dhan_token.json"
+
+
+def pytest_unconfigure(config):
+    _credential_directory.cleanup()
 
 
 @pytest.fixture(autouse=True)

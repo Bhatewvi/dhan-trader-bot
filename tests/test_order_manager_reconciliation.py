@@ -66,7 +66,10 @@ def _position(quantity=30):
     )
 
 
-def test_ambiguous_submission_keeps_correlation_id_for_reconciliation():
+def test_ambiguous_submission_keeps_correlation_id_for_reconciliation(monkeypatch):
+    clock = Mock(wraps=order_manager.datetime)
+    clock.now.return_value = order_manager.datetime(2026, 12, 3, 10, tzinfo=order_manager.IST)
+    monkeypatch.setattr(order_manager, "datetime", clock)
     manager = _manager_with_fake_dhan()
     manager.dhan.NSE_FNO = "NSE_FNO"
     manager.dhan.BUY = "BUY"
