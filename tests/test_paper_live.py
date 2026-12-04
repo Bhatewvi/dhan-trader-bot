@@ -1005,6 +1005,23 @@ def test_open_position_exits_normally_during_midday_lull(
     bot.client.place_order.assert_not_called()
 
 
+def test_opt_in_1420_cutoff_blocks_entries_but_not_protective_exit(
+    tmp_path, monkeypatch, window_clock
+):
+    bot = lull_position(tmp_path, monkeypatch, window_clock)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRADING_WINDOWS",
+                        config.parse_trading_windows("09:25-11:30,13:30-14:20"))
+    assert bot.entry_window_open(at_ist(14, 19))
+    window_clock[0] = at_ist(14, 20)
+    assert not bot.entry_window_open(window_clock[0])
+    set_exit_bid(bot, bot.position["stop_loss"] - bot.position["entry_price"], window_clock[0])
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == "STOP_LOSS"
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is None
+    bot.client.place_order.assert_not_called()
+
+
 def test_trailing_stop_arms_and_exits_during_midday_lull(tmp_path, monkeypatch, window_clock):
     bot = lull_position(tmp_path, monkeypatch, window_clock)
     entry = bot.position["entry_price"]

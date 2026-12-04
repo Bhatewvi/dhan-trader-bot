@@ -157,6 +157,23 @@ def test_reset_replaces_sessions_and_recovers_with_two_retries(monkeypatch, cloc
     login.assert_not_called()
 
 
+def test_transport_backoff_does_not_hold_shared_lock(monkeypatch, clock):
+    first, healthy = Mock(), Mock()
+    first.request.side_effect = requests.ConnectionError("reset")
+    healthy.request.return_value = response()
+    monkeypatch.setattr(limiter.requests, "Session", Mock(side_effect=[first, healthy]))
+    original_sleep = limiter.time.sleep
+
+    def checked_sleep(delay):
+        if delay == 0.5:
+            assert not limiter._THREAD_LOCK.locked()
+            limiter.paced_call("/charts/intraday", lambda: None)
+        original_sleep(delay)
+
+    monkeypatch.setattr(limiter.time, "sleep", checked_sleep)
+    assert limiter.PacedSession().post("https://api.dhan.co/v2/marketfeed/quote").status_code == 200
+
+
 @pytest.mark.parametrize(("method", "path", "attempts"), [
     ("POST", "/marketfeed/quote", 3), ("POST", "/orders", 1),
     ("PUT", "/orders/123", 1), ("DELETE", "/orders/123", 1),

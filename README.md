@@ -251,6 +251,11 @@ value fails at startup rather than allowing unrestricted entries.
 narrow these windows. The unused `NO_TRADE_MIDDAY_START`/`END` settings do not
 gate entries; use `PAPER_LIVE_TRADING_WINDOWS`.
 
+For a one-variable paper experiment, set
+`PAPER_LIVE_TRADING_WINDOWS=09:25-11:30,13:30-14:20`; entries stop at
+14:20 IST while open-position exits remain active. This is not a profitability
+guarantee and does not change the default.
+
 Zero disables each numeric filter. `PAPER_LIVE_MAX_TRADES_PER_DAY` counts
 saved trades whose entry is on the current IST date. `PAPER_LIVE_EXPIRY_DAY_MODE`
 applies when the nearest broker-listed option expiry is today: `same` trades the
@@ -518,13 +523,18 @@ All three projects use the same `dhan_rate_limiter.py` protocol. By default,
 blank by default; an override must be the same absolute directory for every bot
 under the same Windows user. No credentials or account IDs are stored there.
 
-An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers pacing,
-the complete HTTP request/response, and retries. Atomic shared timestamps enforce
+An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers pacing
+and each complete HTTP request/response. Retry backoff occurs outside the lock;
+each retry reacquires the gate. Atomic shared timestamps enforce
 at least 1.15s for all `marketfeed/*`, 3.15s for `optionchain*` (including expiry
 lists), 0.25s for `charts/*`, and 0.15s for `orders*`. Other REST calls use 0.15s.
 Intervals are conservatively measured from completion; slow responses cannot
 shorten spacing. Corrupt/unwritable state blocks requests instead of disabling
 the gate. Monotonic time is used, with epoch fallback after a clock reset.
+This serialized gate does not provide strict exit priority or a circuit breaker:
+an in-flight request or pacing wait may still delay another index. It cannot
+coordinate external clients or different lock directories; account-wide ceilings
+across those clients are unverified.
 
 SDK clients, paper-data transports, authentication REST, and instrument-master
 downloads share the gate. WebSocket traffic is not REST and is unchanged.
