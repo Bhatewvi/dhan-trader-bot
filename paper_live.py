@@ -59,6 +59,13 @@ from config import (
     PAPER_LIVE_TRADING_WINDOWS,
     PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
     PAPER_LIVE_TRAILING_STEP_POINTS,
+    PAPER_LIVE_PYRAMID_ENABLED,
+    PAPER_LIVE_PYRAMID_MAX_LEGS,
+    PAPER_LIVE_PYRAMID_MIN_PROFIT_POINTS,
+    PAPER_LIVE_PYRAMID_STEP_QTY,
+    PAPER_LIVE_PYRAMID_MOVE_SL_TO_BREAKEVEN,
+    PAPER_LIVE_PYRAMID_TRAIL_IN_PROFIT,
+    PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     SLIPPAGE_BUFFER,
@@ -676,6 +683,42 @@ def latest_atr(frame, period=14):
     return float(value)
 
 
+def blended_tranche_average(tranches):
+    weighted = Decimal("0")
+    quantity = 0
+    for tranche in tranches:
+        leg_qty = int(tranche.get("qty", 0))
+        leg_price = Decimal(str(tranche.get("entry_price", "0")))
+        if leg_qty <= 0 or leg_price <= 0:
+            raise ValueError("Invalid pyramid tranche")
+        weighted += leg_qty * leg_price
+        quantity += leg_qty
+    if quantity <= 0:
+        raise ValueError("Pyramid position has no quantity")
+    return weighted / quantity
+
+
+def pyramid_fee_cushion(entry_price, bid, quantity):
+    if quantity <= 0:
+        return Decimal("Infinity")
+    return Decimal("40") / quantity + Decimal("0.0015") * max(
+        Decimal(str(entry_price)), Decimal(str(bid))
+    )
+
+
+def pyramid_profit_eligible(tranches, bid, minimum_points):
+    try:
+        average = blended_tranche_average(tranches)
+    except (KeyError, TypeError, ValueError):
+        return False, Decimal("0"), Decimal("0")
+    bid_value = Decimal(str(bid))
+    gain = bid_value - average
+    cushion = pyramid_fee_cushion(average, bid_value, sum(
+        int(tranche.get("qty", 0)) for tranche in tranches
+    ))
+    return gain >= cushion + Decimal(str(minimum_points)), gain, cushion
+
+
 def save_report(path, report):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".paper-live-", suffix=".tmp")
@@ -753,6 +796,25 @@ class PaperLive:
         self.entry_deadline = entry_deadline
         self.position = self.report["open_position"]
         if self.position is not None:
+            complete = all(key in self.position for key in (
+                "quantity", "lot_size", "entry_time", "entry_price"
+            ))
+            tranches = ([{
+                "leg_index": 0,
+                "entry_price": self.position["entry_price"],
+                "qty": self.position["quantity"],
+                "lot_size": self.position["lot_size"],
+                "entry_ts": self.position["entry_time"],
+                "order_id": "PAPER_NOT_OBSERVED",
+                "state": "BASE_OPEN",
+                "scale_in_slippage": "NOT_OBSERVED",
+            }] if complete else self.position.get("tranches"))
+            if tranches is not None and (not isinstance(tranches, list) or not tranches):
+                raise ValueError("Invalid saved paper tranche state")
+            if complete:
+                self.position["tranches"] = tranches
+                self.position.setdefault("state", "SCALED_OPEN" if len(tranches) > 1 else "BASE_OPEN")
+                self.position.setdefault("_pyramid_lock", False)
             if "step_trail" not in self.position:
                 legacy_peak = self.position.pop("trailing_peak_price", None)
                 legacy_stop = self.position.pop("trailing_stop_price", None)
@@ -1215,6 +1277,13 @@ class PaperLive:
             "strike": metadata["strike"], "tick_size": metadata["tick_size"],
             "side": side.upper(), "quantity": quantity, "lot_size": lot_size,
             "lots": NUM_LOTS, "entry_price": ask,
+            "tranches": [{
+                "leg_index": 0, "entry_price": ask, "qty": quantity,
+                "lot_size": lot_size, "entry_ts": entry_now.isoformat(),
+                "order_id": "PAPER_NOT_OBSERVED", "state": "BASE_OPEN",
+                "scale_in_slippage": "NOT_OBSERVED",
+            }],
+            "state": "BASE_OPEN", "_pyramid_lock": False,
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_quote": quote_details,
@@ -1247,6 +1316,13 @@ class PaperLive:
                 "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
                 "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
                 "step_trail_enabled": PAPER_LIVE_STEP_TRAIL_ENABLED,
+                "pyramid_enabled": PAPER_LIVE_PYRAMID_ENABLED,
+                "pyramid_max_legs": PAPER_LIVE_PYRAMID_MAX_LEGS,
+                "pyramid_min_profit_points": PAPER_LIVE_PYRAMID_MIN_PROFIT_POINTS,
+                "pyramid_step_qty": PAPER_LIVE_PYRAMID_STEP_QTY,
+                "pyramid_move_sl_to_breakeven": PAPER_LIVE_PYRAMID_MOVE_SL_TO_BREAKEVEN,
+                "pyramid_trail_in_profit": PAPER_LIVE_PYRAMID_TRAIL_IN_PROFIT,
+                "pyramid_cutoff_time_ist": PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST.isoformat(timespec="minutes"),
                 "trailing_activation_points": PAPER_LIVE_TRAILING_ACTIVATION_POINTS,
                 "trailing_step_points": PAPER_LIVE_TRAILING_STEP_POINTS,
                 "futures_atr": atr,
@@ -1272,10 +1348,100 @@ class PaperLive:
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
 
+    def maybe_pyramid(self):
+        if not PAPER_LIVE_PYRAMID_ENABLED or not self.position:
+            return
+        position = self.position
+        if position.get("state") == "EXIT_PENDING" or position.get("_pyramid_lock"):
+            return
+        now = datetime.now(IST)
+        if now.time() >= PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST:
+            return
+        if time(11, 30) <= now.time() < time(13, 30):
+            return
+        tranches = position.setdefault("tranches", [])
+        if len(tranches) >= PAPER_LIVE_PYRAMID_MAX_LEGS:
+            return
+        position["_pyramid_lock"] = True
+        try:
+            lot_size = int(position["lot_size"])
+            step_qty = int(PAPER_LIVE_PYRAMID_STEP_QTY) if PAPER_LIVE_PYRAMID_STEP_QTY else lot_size
+            step_qty = min(step_qty, lot_size)
+            if step_qty <= 0:
+                return
+            previous_time = position.get("pyramid_last_leg_time")
+            if previous_time and (now - datetime.fromisoformat(previous_time)).total_seconds() < 30:
+                return
+            quote_details = {}
+            bid, ask, trade_time = self.quote(
+                position["security_id"], step_qty, "buy", quote_details,
+                option_side=position.get("side"), strike=position.get("strike"),
+            )
+            eligible, gain, cushion = pyramid_profit_eligible(
+                tranches, bid, PAPER_LIVE_PYRAMID_MIN_PROFIT_POINTS
+            )
+            if not eligible:
+                return
+            leg_index = len(tranches)
+            idempotency_key = f'{self.report.get("index_symbol", INDEX_SYMBOL)}_{position["security_id"]}_LEG_{leg_index}'
+            if any(tranche.get("idempotency_key") == idempotency_key for tranche in tranches):
+                return
+            tranches.append({
+                "leg_index": leg_index, "entry_price": float(ask), "qty": step_qty,
+                "lot_size": lot_size, "entry_ts": now.isoformat(),
+                "order_id": "PAPER_NOT_OBSERVED", "state": "SCALED_OPEN",
+                "scale_in_slippage": "NOT_OBSERVED", "idempotency_key": idempotency_key,
+            })
+            average = blended_tranche_average(tranches)
+            position["entry_price"] = float(average)
+            position["quantity"] = sum(int(tranche["qty"]) for tranche in tranches)
+            position["lots"] = position["quantity"] // lot_size
+            position["blended_average_price"] = float(average)
+            position["pyramid_last_leg_time"] = now.isoformat()
+            position["state"] = "SCALED_OPEN"
+            if PAPER_LIVE_PYRAMID_MOVE_SL_TO_BREAKEVEN:
+                position["stop_loss"] = max(float(position["stop_loss"]), float(average))
+            if PAPER_LIVE_PYRAMID_TRAIL_IN_PROFIT:
+                trail = position.setdefault("step_trail", {"peak_bid": None, "stop_price": None})
+                candidate = max(average, Decimal(str(bid)) - Decimal(str(PAPER_LIVE_TRAILING_STEP_POINTS)))
+                current = Decimal(str(trail["stop_price"])) if trail["stop_price"] is not None else Decimal(str(position["stop_loss"]))
+                new_stop = max(current, candidate)
+                trail["stop_price"] = float(new_stop)
+                position["stop_loss"] = float(new_stop)
+            stop_points = position["entry_controls"].get("stop_points", STOP_LOSS_POINTS)
+            remaining_budget = Decimal(str(MAX_DAILY_LOSS)) + Decimal(str(self.report["realized_gross_pnl"]))
+            if Decimal(str(stop_points)) * position["quantity"] > remaining_budget:
+                tranches.pop()
+                position["quantity"] = sum(int(tranche["qty"]) for tranche in tranches)
+                position["lots"] = position["quantity"] // lot_size
+                average = blended_tranche_average(tranches)
+                position["entry_price"] = float(average)
+                position["blended_average_price"] = float(average)
+                position["state"] = "BASE_OPEN"
+                position.pop("pyramid_last_leg_time", None)
+                return
+            position["target"] = float(average + Decimal(str(position["entry_controls"].get("target_points", TARGET_POINTS))))
+            logger.info(
+                "PAPER_PYRAMID_SCALE_IN %s",
+                json.dumps({
+                    "index_symbol": self.report.get("index_symbol", INDEX_SYMBOL),
+                    "security_id": position["security_id"], "leg_index": leg_index,
+                    "leg_entry_price": float(ask), "leg_quantity": step_qty,
+                    "blended_average_price": float(average), "total_quantity": position["quantity"],
+                    "trailing_stop_price": position["stop_loss"], "gain_points": float(gain),
+                    "estimated_fee_cushion_points": float(cushion),
+                    "scale_in_slippage": "NOT_OBSERVED", "broker_confirmed_fill": "NOT_OBSERVED",
+                }, separators=(",", ":"), allow_nan=False),
+            )
+            self.persist()
+        finally:
+            position["_pyramid_lock"] = False
+
     def maybe_exit(self, force_reason=None):
         if not self.position:
             return
         position = self.position
+        position["state"] = "EXIT_PENDING"
         quote_details = {}
         bid, _, trade_time = self.quote(
             position["security_id"], position["quantity"], "sell", quote_details,
@@ -1308,7 +1474,9 @@ class PaperLive:
             if trail_stop is not None and bid <= trail_stop:
                 reason = "TRAILING_STOP"
         if not reason:
+            position["state"] = "SCALED_OPEN" if len(position.get("tranches", [])) > 1 else "BASE_OPEN"
             return
+        position["state"] = "CLOSED"
         pnl = round((bid - position["entry_price"]) * position["quantity"], 2)
         trade = {
             **position, "exit_time": now.isoformat(), "exit_price": bid,
@@ -1470,6 +1638,9 @@ def main():
             while not stopping and datetime.now(IST) < deadline:
                 try:
                     bot.maybe_exit()
+                    maybe_pyramid = getattr(bot, "maybe_pyramid", None)
+                    if callable(maybe_pyramid):
+                        maybe_pyramid()
                     if time.monotonic() >= next_candle_check:
                         next_candle_check = time.monotonic() + 15
                         bot.candles(datetime.now(IST))

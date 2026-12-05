@@ -515,6 +515,20 @@ WS_SUBSCRIPTION_MODE=LIVE
 
 and a valid `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN`.
 
+### Opt-in paper profit-only pyramiding
+
+Pyramiding is disabled by default. When enabled, PAPER mode may add at most
+`PAPER_LIVE_PYRAMID_MAX_LEGS - 1` scale-in leg. A scale-in is blocked unless
+the executable bid is above the current blended tranche average by the configured
+minimum profit plus an estimated fee cushion. It is blocked during midday chop,
+after `PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST`, and whenever protective exit
+evaluation has set `EXIT_PENDING`. Protective exits remain independent and win
+over pending scale-ins. The stop is ratcheted only upward, never widened.
+
+Pyramid telemetry is stored in the paper report as tranche state, quantity,
+blended average, and `NOT_OBSERVED` scale-in fill/slippage markers. Broker
+confirmation and actual incremental fees remain `UNVERIFIED`.
+
 ### Shared Dhan REST request gate
 
 All three projects use the same `dhan_rate_limiter.py` protocol. By default,
