@@ -36,6 +36,15 @@ The [configuration template](.env.example) documents these optional controls:
   holding; protective quotes retain freshness/depth checks and global pacing.
 - `PAPER_LIVE_ITM_STEPS=0`: ATM baseline; positive steps move CE lower / PE higher
   on available same-side strikes. Boundaries clamp, but the result must be ITM.
+- `PAPER_LIVE_EXPIRY_ITM_STEPS=0`: optional expiry-day ITM steps; `0` keeps the
+  normal `PAPER_LIVE_ITM_STEPS`.
+- `PAPER_LIVE_SKIP_EXPIRY_DAY=false`: when enabled, blocks new entries for the
+  active expiry day; protective exits continue.
+
+Paper entries and exits record the broker-listed contract's DTE, expiry-day flag,
+weekday, and observed entry indicators. Missing historical expiry context is
+`NOT_OBSERVED`. Each index process has a transient-data circuit breaker; while
+open it skips non-protective data requests, but protective option quotes remain eligible.
 
 Existing stops, `MAX_DAILY_LOSS`, consecutive-loss/daily-trade limits, expiry-day
 controls and entry windows remain intact. Caps apply per workspace/index, not
@@ -536,16 +545,20 @@ All three projects use the same `dhan_rate_limiter.py` protocol. By default,
 blank by default; an override must be the same absolute directory for every bot
 under the same Windows user. No credentials or account IDs are stored there.
 
-An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers pacing
-and each complete HTTP request/response. Retry backoff occurs outside the lock;
-each retry reacquires the gate. Atomic shared timestamps enforce
-at least 1.15s for all `marketfeed/*`, 3.15s for `optionchain*` (including expiry
-lists), 0.25s for `charts/*`, and 0.15s for `orders*`. Other REST calls use 0.15s.
+An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers each
+complete HTTP request/response, but is released while waiting for a pacing slot.
+Callers reacquire the gate and recheck the slot before sending; retry backoff
+also occurs outside the lock, and each retry reacquires the gate. Atomic shared
+timestamps enforce at least 1.15s for all `marketfeed/*`, 3.15s for
+`optionchain*` (including expiry lists), 0.25s for `charts/*`, and 0.15s for
+`orders*`. Option-chain requests are paced separately by underlying, segment,
+and expiry when those details are present; requests without them use a shared
+fallback bucket. Other REST calls use 0.15s.
 Intervals are conservatively measured from completion; slow responses cannot
 shorten spacing. Corrupt/unwritable state blocks requests instead of disabling
 the gate. Monotonic time is used, with epoch fallback after a clock reset.
-This serialized gate does not provide strict exit priority or a circuit breaker:
-an in-flight request or pacing wait may still delay another index. It cannot
+This serialized gate does not provide strict exit priority; an in-flight HTTP
+request may still delay another index. It cannot
 coordinate external clients or different lock directories; account-wide ceilings
 across those clients are unverified.
 

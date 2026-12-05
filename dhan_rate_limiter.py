@@ -39,6 +39,33 @@ def endpoint_bucket(url):
     return "other"
 
 
+def pacing_bucket(url, kwargs=None):
+    bucket = endpoint_bucket(url)
+    if bucket != "chain":
+        return bucket
+    request_kwargs = kwargs or {}
+    payload = request_kwargs.get("json")
+    if not isinstance(payload, dict):
+        body = request_kwargs.get("data")
+        if isinstance(body, (str, bytes, bytearray)):
+            try:
+                payload = json.loads(body)
+            except (TypeError, ValueError):
+                return bucket
+    if not isinstance(payload, dict):
+        return bucket
+    underlying = payload.get("UnderlyingScrip")
+    segment = payload.get("UnderlyingSeg")
+    expiry = payload.get("Expiry")
+    if (
+        isinstance(underlying, (int, str)) and not isinstance(underlying, bool)
+        and isinstance(segment, str) and segment
+        and isinstance(expiry, str) and expiry
+    ):
+        return f"chain:{segment}:{underlying}:{expiry}"
+    return bucket
+
+
 def _lock(handle, unlock=False):
     handle.seek(0)
     if os.name == "nt":
@@ -69,16 +96,20 @@ class RequestPacer:
             ):
                 raise RuntimeError("Invalid Dhan shared rate state; requests blocked")
 
-    def wait(self):
+    def delay(self):
         previous = self.state.get(self.bucket)
-        if previous is not None:
-            elapsed = time.monotonic() - previous["monotonic"]
-            if elapsed < 0:
-                # Monotonic clocks restart on reboot; retain epoch as a safe fallback.
-                elapsed = time.time() - previous["epoch"]
-            delay = INTERVALS[self.bucket] - max(0.0, elapsed)
-            if delay > 0:
-                time.sleep(delay)
+        if previous is None:
+            return 0.0
+        elapsed = time.monotonic() - previous["monotonic"]
+        if elapsed < 0:
+            # Monotonic clocks restart on reboot; retain epoch as a safe fallback.
+            elapsed = time.time() - previous["epoch"]
+        interval = INTERVALS["chain"] if self.bucket.startswith("chain:") else INTERVALS[self.bucket]
+        return max(0.0, interval - max(0.0, elapsed))
+
+    def wait(self):
+        if self.delay() > 0:
+            raise RuntimeError("Dhan pacing slot was not available")
         self.record()
 
     def record(self):
@@ -96,27 +127,33 @@ class RequestPacer:
 
 
 @contextmanager
-def request_slot(url):
+def request_slot(url, bucket=None):
     configured = os.getenv("DHAN_SHARED_LOCK_DIR", "").strip()
     directory = Path(configured).expanduser() if configured else Path.home() / ".dhan_trader_bot"
     if not directory.is_absolute():
         raise ValueError("DHAN_SHARED_LOCK_DIR must be an absolute shared directory")
-    with _THREAD_LOCK:
-        directory.mkdir(parents=True, exist_ok=True)
-        # Locking beyond EOF is supported; seeding a byte races other lock holders.
-        with (directory / "dhan_api.lock").open("a+b") as handle:
-            while True:
+    directory.mkdir(parents=True, exist_ok=True)
+    selected_bucket = bucket or endpoint_bucket(url)
+    # Locking beyond EOF is supported; seeding a byte races other lock holders.
+    with (directory / "dhan_api.lock").open("a+b") as handle:
+        while True:
+            wait = 0.05
+            with _THREAD_LOCK:
                 try:
                     _lock(handle)
-                    break
                 except OSError as error:
                     if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
-                    time.sleep(0.05)
-            try:
-                yield RequestPacer(directory, endpoint_bucket(url))
-            finally:
-                _lock(handle, unlock=True)
+                else:
+                    try:
+                        pacer = RequestPacer(directory, selected_bucket)
+                        wait = pacer.delay()
+                        if wait <= 0:
+                            yield pacer
+                            return
+                    finally:
+                        _lock(handle, unlock=True)
+            time.sleep(wait)
 
 
 def paced_call(url, method, *args, **kwargs):
@@ -145,13 +182,14 @@ class PacedSession:
     def request(self, method, url, **kwargs):
         kwargs.setdefault("allow_redirects", False)
         bucket = endpoint_bucket(url)
+        rate_bucket = pacing_bucket(url, kwargs)
         path = urlsplit(url).path.lower()
         retry_safe = bucket in {"quote", "chain", "data"} or (
             method.upper() in {"GET", "HEAD"} and not path.endswith("/renewtoken")
         )
         for attempt in range(3):
             try:
-                with request_slot(url) as pacer:
+                with request_slot(url, rate_bucket) as pacer:
                     pacer.wait()
                     try:
                         response = self.session.request(method, url, **kwargs)

@@ -21,10 +21,48 @@ import paper_live
 import config
 from models import OptionType
 from order_manager import OrderManager
-from utils import calculate_atm_strike, get_strike_range
+from utils import CircuitBreaker, calculate_atm_strike, get_strike_range, option_expiry_context
 
 
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
+
+
+@pytest.mark.parametrize(
+    ("expiry", "reference_date", "expected"),
+    [
+        ("2026-11-30", NOW.date(), {
+            "dte": 0, "is_expiry_day": True, "expiry_weekday": "Monday",
+        }),
+        ("2026-12-01", NOW.date(), {
+            "dte": 1, "is_expiry_day": False, "expiry_weekday": "Tuesday",
+        }),
+        (None, NOW.date(), {
+            "dte": "NOT_OBSERVED", "is_expiry_day": "NOT_OBSERVED",
+            "expiry_weekday": "NOT_OBSERVED",
+        }),
+    ],
+)
+def test_option_expiry_context(expiry, reference_date, expected):
+    assert option_expiry_context(expiry, reference_date) == expected
+
+
+def test_transient_circuit_breaker_opens_half_opens_and_recovers(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(paper_live.time, "monotonic", lambda: clock[0])
+    breaker = CircuitBreaker(failure_threshold=1, base_delay=2, max_delay=3, jitter=1)
+
+    assert breaker.state == "CLOSED"
+    assert breaker.allow_request()
+    breaker.record_failure()
+    assert breaker.state == "OPEN"
+    assert 2 <= breaker.retry_at <= 3
+    assert not breaker.allow_request()
+
+    clock[0] = breaker.retry_at
+    assert breaker.allow_request()
+    assert breaker.state == "HALF_OPEN"
+    breaker.record_success()
+    assert breaker.state == "CLOSED"
 
 
 @pytest.fixture(autouse=True)
@@ -616,6 +654,33 @@ LONG_SIGNAL = {"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}
 NO_SIGNAL = {"close": 100, "ema_9": 100, "vwap": 105, "rsi": 50}
 
 
+def test_skip_expiry_day_blocks_entries_before_chain(tmp_path, monkeypatch):
+    target = NOW
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_SKIP_EXPIRY_DAY", True)
+    bot = make_entry_bot(tmp_path)
+    bot.client.expiry_list.return_value = {
+        "status": "success", "data": {"data": [target.date().isoformat()]},
+    }
+
+    bot.maybe_enter(LONG_SIGNAL, target)
+
+    assert bot.position is None
+    bot.client.option_chain.assert_not_called()
+    bot.client.quote_data.assert_not_called()
+
+
+def test_open_data_circuit_does_not_block_option_quote(tmp_path):
+    bot = make_entry_bot(tmp_path)
+    bot._api_circuit_breaker.state = "OPEN"
+    bot._api_circuit_breaker.retry_at = paper_live.time.monotonic() + 30
+    method = Mock(return_value={"status": "success", "data": {"data": {"ok": True}}})
+
+    bot.request_data("quote", method)
+
+    method.assert_called_once()
+    assert bot._api_circuit_breaker.state == "CLOSED"
+
+
 @pytest.fixture
 def step_trail_bot(tmp_path, monkeypatch):
     monkeypatch.setattr(paper_live.time, "sleep", Mock())
@@ -701,6 +766,13 @@ def test_step_trail_exit_uses_actual_bid_not_floor(step_trail_bot, caplog, gain)
     assert event["peak_bid"] == entry + 20
     assert event["points"] == gain
     assert event["timestamp"] == NOW.isoformat()
+    exit_event = json.loads(next(
+        record.message.split("PAPER_TRADE_EXIT ", 1)[1]
+        for record in caplog.records
+        if "PAPER_TRADE_EXIT " in record.message
+    ))
+    assert exit_event["dte"] == bot.report["closed_trades"][0]["dte"]
+    assert exit_event["is_expiry_day"] is False
 
 
 @pytest.mark.parametrize("gain", [40, 45])
@@ -1520,6 +1592,10 @@ def test_entry_uses_broker_thursday_expiry_and_master_lot_size(tmp_path):
     bot.maybe_enter(LONG_SIGNAL, NOW)
 
     assert bot.position["expiry"] == "2026-12-03"
+    assert bot.position["dte"] == 3
+    assert bot.position["is_expiry_day"] is False
+    assert bot.position["expiry_weekday"] == "Thursday"
+    assert bot.position["expiry_cycle"] == "weekly_and_monthly"
     assert bot.position["quantity"] == 40
     assert bot.position["lot_size"] == 20
     assert bot.position["tick_size"] == 0.05

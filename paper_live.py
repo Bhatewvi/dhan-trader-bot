@@ -48,7 +48,9 @@ from config import (
     PAPER_LIVE_MAX_SPREAD_POINTS,
     PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
     PAPER_LIVE_EXIT_PRIORITY,
+    PAPER_LIVE_EXPIRY_ITM_STEPS,
     PAPER_LIVE_ITM_STEPS,
+    PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS,
     PAPER_LIVE_MAX_TRADES_PER_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
@@ -73,7 +75,14 @@ from instruments import (
     resolve_index_security_id,
     resolve_option_metadata,
 )
-from utils import logger, select_active_expiry, trading_deadline
+from utils import (
+    CircuitBreaker,
+    CircuitOpenError,
+    logger,
+    option_expiry_context,
+    select_active_expiry,
+    trading_deadline,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 START = clock_time(9, 15)
@@ -670,6 +679,7 @@ class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
                  entry_deadline=None, index_id=None):
         self.client = client
+        self._api_circuit_breaker = CircuitBreaker()
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._data_auth_rejected = False
@@ -690,6 +700,10 @@ class PaperLive:
                 "depth_update_time": "NOT_OBSERVED",
                 "broker_fills": "NOT_OBSERVED",
                 "brokerage_taxes_slippage": "NOT_OBSERVED",
+                "mfe": "NOT_OBSERVED",
+                "mae": "NOT_OBSERVED",
+                "tick_level_fill_slippage": "NOT_OBSERVED",
+                "broker_fees": "UNVERIFIED",
                 "net_profitability": "UNVERIFIED",
                 "scrip_master_live_validation": "UNVERIFIED",
             },
@@ -753,6 +767,11 @@ class PaperLive:
     def request_data(self, kind, method, *args, **kwargs):
         intervals = {"data": 0.25, "chain": 3.1, "quote": 1.1}
         kinds = ("data", "chain") if kind == "chain" else (kind,)
+        if kind != "quote" and not self._api_circuit_breaker.allow_request():
+            retry_after = max(0.0, self._api_circuit_breaker.retry_at - time.monotonic())
+            raise CircuitOpenError(
+                f"{INDEX_SYMBOL} data circuit OPEN; retry in {retry_after:.1f}s"
+            )
         attempt = 0
         auth_recovered = False
         if self._data_auth_rejected or token_rejected(self.client.dhan_http.access_token):
@@ -773,7 +792,9 @@ class PaperLive:
             for key in kinds:
                 self._request_times[key] = now
             try:
-                return response_data(method(*args, **kwargs))
+                result = response_data(method(*args, **kwargs))
+                self._api_circuit_breaker.record_success()
+                return result
             except DhanDataAuthError as error:
                 self._data_auth_rejected = True
                 reject_access_token(self.client.dhan_http.access_token)
@@ -786,14 +807,17 @@ class PaperLive:
                     self.pause_data_auth(recovery_error)
             except DhanTransientDataError as error:
                 if attempt == 2:
+                    self._api_circuit_breaker.record_failure()
                     raise type(error)(f"{kind} request: {error}") from error
                 delay = 2 ** (attempt + 1)
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
                 attempt += 1
             except DhanRejectedDataError as error:
+                self._api_circuit_breaker.record_non_transient_failure()
                 raise type(error)(f"{kind} request: {error}") from error
             except RuntimeError as error:
+                self._api_circuit_breaker.record_non_transient_failure()
                 raise RuntimeError(f"{kind} request: {error}") from error
 
     def recover_data_auth(self):
@@ -812,6 +836,7 @@ class PaperLive:
         print("Market-data token rejected; retrying with updated credentials", flush=True)
 
     def pause_data_auth(self, error):
+        self._api_circuit_breaker.record_failure()
         if not self._data_auth_notice:
             print(AUTO_LOGIN_PAUSE_MESSAGE, flush=True)
             self._data_auth_notice = True
@@ -970,7 +995,15 @@ class PaperLive:
             self._expiries = expiries
         expiries = self._expiries
         expiry = select_active_expiry(expiries, now.date())
-        expiry_day = str(expiry)[:10] == now.date().isoformat()
+        nearest_expiry_context = option_expiry_context(expiry, now.date())
+        expiry_day = nearest_expiry_context["is_expiry_day"] is True
+        if PAPER_LIVE_SKIP_EXPIRY_DAY and expiry_day:
+            self.guard_notice(
+                ("skip_expiry", now.date()),
+                f"Entries paused: nearest expiry {str(expiry)[:10]} is today "
+                "(PAPER_LIVE_SKIP_EXPIRY_DAY=true)",
+            )
+            return
         max_spread_bps = (
             PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS
             if expiry_day and PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS else PAPER_LIVE_MAX_SPREAD_BPS
@@ -995,6 +1028,8 @@ class PaperLive:
                 ("next_expiry", now.date()),
                 f"Expiry day: entries use next listed expiry {str(expiry)[:10]}",
             )
+        expiry_context = option_expiry_context(expiry, now.date())
+        is_active_expiry_day = expiry_context["is_expiry_day"]
         chain = self.request_data(
             "chain", self.client.option_chain, self.index_id, INDEX_EXCHANGE_SEGMENT, expiry
         ).get("data")
@@ -1003,9 +1038,17 @@ class PaperLive:
         spot = float(chain["last_price"])
         if not math.isfinite(spot) or spot <= 0:
             raise ValueError("Invalid index price in option chain")
-        selection = {"itm_steps": PAPER_LIVE_ITM_STEPS, "spot_reference": spot}
+        itm_steps = (
+            PAPER_LIVE_EXPIRY_ITM_STEPS
+            if is_active_expiry_day is True and PAPER_LIVE_EXPIRY_ITM_STEPS
+            else PAPER_LIVE_ITM_STEPS
+        )
+        selection = {
+            "itm_steps": itm_steps,
+            "spot_reference": spot,
+        }
         try:
-            strike = select_option_strike(chain["oc"], spot, side, PAPER_LIVE_ITM_STEPS)
+            strike = select_option_strike(chain["oc"], spot, side, itm_steps)
         except ValueError as error:
             logger.warning("PAPER_OPTION_REJECTED %s", json.dumps({
                 **selection, "option_side": side.upper(), "expiry": expiry, "reason": str(error),
@@ -1019,6 +1062,18 @@ class PaperLive:
             expected_expiry=expiry,
             expected_strike=float(strike),
             expected_option_type=side.upper(),
+        )
+        logger.info(
+            "PAPER_OPTION_SELECTED %s",
+            json.dumps({
+                **selection,
+                **expiry_context,
+                "expiry_cycle": "weekly_and_monthly",
+                "expiry": expiry,
+                "strike": float(strike),
+                "security_id": security_id,
+                "option_side": side.upper(),
+            }, separators=(",", ":"), allow_nan=False),
         )
         if PAPER_LIVE_STOP_COOLDOWN_SECONDS and self.contract_cooling_down(security_id, datetime.now(IST)):
             return
@@ -1037,6 +1092,7 @@ class PaperLive:
             return
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
+            **expiry_context, "expiry_cycle": "weekly_and_monthly",
             "side": side.upper(), "quantity": quantity, "entry_price": ask,
             "lot_size": contract["lot_size"], "tick_size": contract["tick_size"],
             "contract_expiry": contract["expiry"],
@@ -1054,6 +1110,9 @@ class PaperLive:
                 "loss_cooldown_seconds": PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
                 "exit_priority": PAPER_LIVE_EXIT_PRIORITY,
                 "expiry_day": expiry_day,
+                "expiry_itm_steps": PAPER_LIVE_EXPIRY_ITM_STEPS,
+                "skip_expiry_day": PAPER_LIVE_SKIP_EXPIRY_DAY,
+                "active_contract_is_expiry_day": is_active_expiry_day,
                 "max_trades_per_day": PAPER_LIVE_MAX_TRADES_PER_DAY,
                 "expiry_day_mode": PAPER_LIVE_EXPIRY_DAY_MODE,
                 "entry_start_time": (
@@ -1079,6 +1138,17 @@ class PaperLive:
             "stop_loss": max(contract["tick_size"], ask - STOP_LOSS_POINTS),
             "target": ask + TARGET_POINTS,
         }
+        logger.info(
+            "PAPER_TRADE_ENTRY %s",
+            json.dumps({
+                "index_symbol": self.report.get("index_symbol", INDEX_SYMBOL),
+                "security_id": security_id,
+                "expiry": expiry,
+                **expiry_context,
+                "expiry_cycle": "weekly_and_monthly",
+                "entry_indicators": self.position["entry_indicators"],
+            }, separators=(",", ":"), allow_nan=False),
+        )
         self.persist()
         print(f"PAPER entry: {side.upper()} {strike}, quantity {quantity}, ask {ask:.2f}", flush=True)
 
@@ -1165,6 +1235,19 @@ class PaperLive:
             "exit_quote": quote_details,
             "gross_pnl": pnl, "net_pnl": None,
         }
+        logger.info(
+            "PAPER_TRADE_EXIT %s",
+            json.dumps({
+                "index_symbol": self.report.get("index_symbol", INDEX_SYMBOL),
+                "security_id": position["security_id"],
+                "expiry": position.get("expiry", "NOT_OBSERVED"),
+                "dte": position.get("dte", "NOT_OBSERVED"),
+                "is_expiry_day": position.get("is_expiry_day", "NOT_OBSERVED"),
+                "expiry_weekday": position.get("expiry_weekday", "NOT_OBSERVED"),
+                "exit_reason": reason,
+                "gross_pnl": pnl,
+            }, separators=(",", ":"), allow_nan=False),
+        )
         self.report["closed_trades"].append(trade)
         self.report["realized_gross_pnl"] = round(
             self.report["realized_gross_pnl"] + pnl, 2
