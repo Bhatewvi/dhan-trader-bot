@@ -298,6 +298,9 @@ def normalize_trade(row: dict, index: str | None, source: str, notes: list[str])
         "broker_net_status": "BROKER_CONFIRMED" if confirmed and
         (broker_net is not None or reported_net is not None) else UNVERIFIED,
         "broker_fee_status": "BROKER_CONFIRMED" if confirmed and broker_fees is not None else UNVERIFIED,
+        "leg_count": len(row.get("tranches", [])) if isinstance(row.get("tranches"), list) else 1,
+        "blended_average_price": optional(row.get("blended_average_price"), "blended average price"),
+        "pyramid_enabled": bool(controls.get("pyramid_enabled", False)),
         "mfe_points": optional(row.get("mfe_points"), "MFE"),
         "mae_points": optional(row.get("mae_points"), "MAE"),
         "entry_ema": optional(first(indicators, "ema_9", "ema"), "EMA"),
