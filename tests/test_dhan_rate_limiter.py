@@ -122,6 +122,50 @@ def test_spacing_includes_response_time_and_failed_calls(clock, path, interval):
     assert starts[1] - starts[0] >= 0.7 + interval - 1e-9
 
 
+def test_chain_pacing_is_per_underlying_and_expiry(monkeypatch, tmp_path, clock):
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path))
+    session = Mock()
+    session.request.return_value = response()
+    monkeypatch.setattr(limiter.requests, "Session", Mock(return_value=session))
+    paced = limiter.PacedSession()
+    url = "https://api.dhan.co/v2/optionchain"
+    first = {"UnderlyingScrip": 51, "UnderlyingSeg": "IDX_I", "Expiry": "2026-12-03"}
+    other_expiry = {**first, "Expiry": "2026-12-10"}
+
+    paced.post(url, data=json.dumps(first))
+    paced.post(url, data=json.dumps(other_expiry))
+    assert not clock.sleeps
+    paced.post(url, data=json.dumps(first))
+
+    assert clock.sleeps == [limiter.INTERVALS["chain"]]
+    state = json.loads((tmp_path / "dhan_rate_state.json").read_text())
+    assert set(state) == {
+        "chain:IDX_I:51:2026-12-03", "chain:IDX_I:51:2026-12-10",
+    }
+
+
+def test_pacing_wait_releases_shared_locks(clock):
+    limiter.paced_call("/optionchain", lambda: None)
+    original_sleep = limiter.time.sleep
+    other_endpoint_calls = []
+
+    def checked_sleep(delay):
+        if delay >= limiter.INTERVALS["chain"]:
+            assert not limiter._THREAD_LOCK.locked()
+            limiter.paced_call(
+                "/charts/intraday", lambda: other_endpoint_calls.append(clock.now)
+            )
+        original_sleep(delay)
+
+    limiter.time.sleep = checked_sleep
+    try:
+        limiter.paced_call("/optionchain", lambda: None)
+    finally:
+        limiter.time.sleep = original_sleep
+
+    assert len(other_endpoint_calls) == 1
+
+
 def response(status=200):
     result = requests.Response()
     result.status_code = status

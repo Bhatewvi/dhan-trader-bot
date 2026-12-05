@@ -7,6 +7,7 @@ import asyncio
 import functools
 import logging
 import os
+import random
 import time
 from datetime import date, datetime, time as clock_time, timedelta
 from typing import Any, Callable, Optional
@@ -73,6 +74,57 @@ def setup_logging() -> logging.Logger:
 logger = setup_logging()
 
 
+class CircuitOpenError(RuntimeError):
+    """Raised when a transient-data circuit is open for a non-protective request."""
+
+
+class CircuitBreaker:
+    def __init__(
+        self, failure_threshold=3, base_delay=1.0, max_delay=30.0, jitter=0.5
+    ):
+        self.failure_threshold = failure_threshold
+        self.base_delay = base_delay
+        self.max_delay = max_delay
+        self.jitter = jitter
+        self.state = "CLOSED"
+        self.failures = 0
+        self.retry_at = 0.0
+
+    def allow_request(self):
+        now = time.monotonic()
+        if self.state == "OPEN":
+            if now < self.retry_at:
+                return False
+            self.state = "HALF_OPEN"
+            logger.info("PAPER_DATA_CIRCUIT state=HALF_OPEN")
+        return True
+
+    def record_success(self):
+        was_half_open = self.state == "HALF_OPEN"
+        self.state = "CLOSED"
+        self.failures = 0
+        self.retry_at = 0.0
+        if was_half_open:
+            logger.info("PAPER_DATA_CIRCUIT state=CLOSED")
+
+    def record_failure(self):
+        self.failures += 1
+        if self.state == "HALF_OPEN" or self.failures >= self.failure_threshold:
+            exponent = min(16, max(0, self.failures - self.failure_threshold))
+            delay = min(self.max_delay, self.base_delay * (2 ** exponent))
+            jitter = random.uniform(0.0, min(self.jitter, self.max_delay - delay))
+            self.retry_at = time.monotonic() + delay + jitter
+            self.state = "OPEN"
+            logger.warning(
+                "PAPER_DATA_CIRCUIT state=OPEN retry_after_seconds=%.1f",
+                delay + jitter,
+            )
+
+    def record_non_transient_failure(self):
+        if self.state == "HALF_OPEN":
+            self.record_failure()
+
+
 # =============================================================================
 # EXPIRY DATE CALCULATION
 # =============================================================================
@@ -126,6 +178,28 @@ def select_active_expiry(
     if not eligible:
         raise ValueError("No current option expiry")
     return min(eligible)[1]
+
+
+def option_expiry_context(expiry: object, reference_date: date) -> dict[str, object]:
+    """Return observed DTE/day context for a broker-listed option expiry."""
+    unknown = {
+        "dte": "NOT_OBSERVED",
+        "is_expiry_day": "NOT_OBSERVED",
+        "expiry_weekday": "NOT_OBSERVED",
+    }
+    if not isinstance(expiry, str) or not isinstance(reference_date, date):
+        return unknown
+    try:
+        expiry_date = date.fromisoformat(expiry[:10])
+    except ValueError:
+        return unknown
+    if isinstance(reference_date, datetime):
+        reference_date = reference_date.date()
+    return {
+        "dte": (expiry_date - reference_date).days,
+        "is_expiry_day": expiry_date == reference_date,
+        "expiry_weekday": expiry_date.strftime("%A"),
+    }
 
 
 def select_banknifty_monthly_expiry(
