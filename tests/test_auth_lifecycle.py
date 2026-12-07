@@ -365,3 +365,39 @@ def test_env_example_contains_no_real_secret_values():
         if line.startswith(("DHAN_CLIENT_ID=", "DHAN_ACCESS_TOKEN=", "DHAN_PIN=", "DHAN_TOTP_SECRET=")):
             assert line.count("=") == 1
             assert line.split("=", 1)[1].strip() == ""
+
+
+def test_env_token_overwrite_deduplicates_and_preserves_other_lines(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        b"# preserved\r\nOTHER=value  \r\nDHAN_ACCESS_TOKEN=old-token\r\n"
+        b" export DHAN_ACCESS_TOKEN='other-old-token' \r\n"
+        b"DHAN_ACCESS_TOKEN = third-old-token\r\n"
+        b"AFTER=keep\r\n"
+    )
+    monkeypatch.setattr(auth, "TOKEN_FILE", tmp_path / ".dhan_token.json")
+    monkeypatch.setenv("DHAN_PERSIST_TOKEN_TO_ENV", "true")
+    auth.update_env_token("new-token")
+    text = env_file.read_text(encoding="utf-8")
+    assert text.count("DHAN_ACCESS_TOKEN=") == 1
+    assert "DHAN_ACCESS_TOKEN=new-token\n" in text
+    assert "old-token" not in text
+    assert "# preserved\nOTHER=value  \n" in text
+    assert "AFTER=keep\n" in text
+
+
+def test_env_token_overwrite_rejects_newline_injection(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    original = b"DHAN_ACCESS_TOKEN=old-token\nOTHER=keep\n"
+    env_file.write_bytes(original)
+    monkeypatch.setattr(auth, "TOKEN_FILE", tmp_path / ".dhan_token.json")
+    monkeypatch.setenv("DHAN_PERSIST_TOKEN_TO_ENV", "true")
+    with pytest.raises(ValueError, match="Invalid access token"):
+        auth.update_env_token("new-token\nOTHER=changed")
+    assert env_file.read_bytes() == original
+
+
+@pytest.mark.parametrize("token", ["new-token\r\n", "new token", 123])
+def test_invalid_token_response_is_rejected_before_persistence(token):
+    with pytest.raises(auth.NonRetryableAuthError, match="valid access token"):
+        auth._extract_token_response({"accessToken": token})

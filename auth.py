@@ -206,12 +206,15 @@ def update_env_token(access_token: str) -> None:
     if not _env_bool("DHAN_PERSIST_TOKEN_TO_ENV", False):
         return
     env_file = TOKEN_FILE.parent / ".env"
+    if not access_token or any(char.isspace() for char in access_token):
+        raise ValueError("Invalid access token for .env persistence")
     lines = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
     replaced = False
     output = []
     for line in lines:
-        if line.strip().startswith("DHAN_ACCESS_TOKEN="):
-            output.append("DHAN_ACCESS_TOKEN=" + access_token)
+        if re.match(r"^\s*(?:export\s+)?DHAN_ACCESS_TOKEN\s*=", line):
+            if not replaced:
+                output.append("DHAN_ACCESS_TOKEN=" + access_token)
             replaced = True
         else:
             output.append(line)
@@ -226,7 +229,7 @@ def update_env_token(access_token: str) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write("\n".join(output).rstrip() + "\n")
+            handle.write("\n".join(output) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, env_file)
@@ -406,9 +409,9 @@ def _extract_token_response(parsed: dict) -> tuple[str, Optional[str]]:
         or parsed.get("expiry_time")
         or parsed.get("exp")
     )
-    if not token:
-        raise NonRetryableAuthError("Dhan did not return an access token")
-    return str(token), str(expiry) if expiry is not None else None
+    if not isinstance(token, str) or not token or any(char.isspace() for char in token):
+        raise NonRetryableAuthError("Dhan did not return a valid access token")
+    return token, str(expiry) if expiry is not None else None
 
 
 def _response_mentions_expired(parsed: dict) -> bool:
