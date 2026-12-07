@@ -23,6 +23,17 @@ A scalping bot configured by default for NIFTY options using the [DhanHQ v2 API]
 - **Paper Trading Mode** - Test strategies without risking real money
 - **Rate Limit Handling** - Throttles order, quote, and option-chain requests
 
+## Mode 8 market-data check
+
+Mode 8 is read-only and does not enable LIVE guards or place orders. It checks
+the configured index and futures in the scrip master, expiry and option metadata,
+spot and futures REST quotes, futures volume, and executable option depth for
+the configured quantity. Futures and option last-trade timestamps must be at
+most 30 seconds old; checks can therefore fail outside active trading even with
+valid credentials. Spot-quote freshness, WebSocket delivery, depth update times,
+and real execution remain UNVERIFIED. Broker calls use shared REST pacing and
+may wait for other processes.
+
 ## Opt-in PAPER forensic controls
 
 The [configuration template](.env.example) documents these optional controls:

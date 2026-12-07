@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,12 +11,53 @@ import pytest
 import live_readiness
 
 
+NOW = datetime(2026, 12, 1, 10, 0, tzinfo=live_readiness.IST)
+EXPIRY = "2026-12-29"
+
+
 def ready_client():
-    client = Mock(spec=["get_fund_limits", "get_order_list", "quote_data", "place_order"])
+    client = Mock(spec=["get_fund_limits", "get_order_list", "expiry_list",
+                        "option_chain", "quote_data", "place_order"])
     client.get_fund_limits.return_value = {"status": "success", "data": {}}
     client.get_order_list.return_value = {"status": "success", "data": []}
-    client.quote_data.return_value = {"status": "success", "data": {}}
+    client.expiry_list.return_value = {"status": "success", "data": {"data": [EXPIRY]}}
+    client.option_chain.return_value = {"status": "success", "data": {"data": {
+        "last_price": 64000,
+        "oc": {"64000": {"ce": {"security_id": 12345}, "pe": {"security_id": 12346}}},
+    }}}
+    option = {
+        "last_trade_time": NOW.strftime("%d/%m/%Y %H:%M:%S"),
+        "depth": {"buy": [{"price": 100, "quantity": 1000}],
+                  "sell": [{"price": 101, "quantity": 1000}]},
+    }
+    client.quote_data.return_value = {"status": "success", "data": {"data": {
+        "IDX_I": {"25": {"last_price": 64000}},
+        "NSE_FNO": {
+            "58872": {"last_price": 64001, "volume": 100,
+                      "last_trade_time": NOW.strftime("%d/%m/%Y %H:%M:%S")},
+            "12345": option.copy(), "12346": option.copy(),
+        },
+    }}}
     return client
+
+
+def instrument_master():
+    rows = [
+        {"SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "I", "SEM_INSTRUMENT_NAME": "INDEX",
+         "SEM_TRADING_SYMBOL": "NIFTY", "SEM_SMST_SECURITY_ID": "25"},
+        {"SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D", "SEM_INSTRUMENT_NAME": "FUTIDX",
+         "SEM_TRADING_SYMBOL": "NIFTY-DEC-FUT", "SEM_SMST_SECURITY_ID": "58872",
+         "SEM_EXPIRY_DATE": EXPIRY},
+    ]
+    for side, security_id in (("CE", "12345"), ("PE", "12346")):
+        rows.append({
+            "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D", "SEM_INSTRUMENT_NAME": "OPTIDX",
+            "SEM_TRADING_SYMBOL": f"NIFTY-DEC-64000-{side}",
+            "SEM_SMST_SECURITY_ID": security_id, "SEM_EXPIRY_DATE": EXPIRY,
+            "SEM_STRIKE_PRICE": "64000", "SEM_OPTION_TYPE": side,
+            "SEM_LOT_UNITS": "30", "SEM_TICK_SIZE": "0.05",
+        })
+    return pd.DataFrame(rows)
 
 
 def run_main(monkeypatch, client, profile_id="client"):
@@ -31,8 +73,17 @@ def run_main(monkeypatch, client, profile_id="client"):
     monkeypatch.setattr(dhanhq, "dhanhq", lambda ctx: client)
     import paper_live
 
-    monkeypatch.setattr(paper_live, "load_master", lambda: pd.DataFrame())
-    monkeypatch.setattr(paper_live, "select_future", lambda master, today: "58872")
+    monkeypatch.setattr(paper_live, "load_master", instrument_master)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "NIFTY")
+    monkeypatch.setattr(live_readiness.config, "INDEX_SYMBOL", "NIFTY")
+    monkeypatch.setattr(live_readiness.config, "INDEX_EXCHANGE_SEGMENT", "IDX_I")
+    monkeypatch.setattr(live_readiness.config, "PAPER_LIVE_ITM_STEPS", 0)
+    monkeypatch.setattr(live_readiness.config, "PAPER_LIVE_SKIP_EXPIRY_DAY", False)
+    monkeypatch.setattr(live_readiness.config, "NUM_LOTS", 1)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW
+    clock.strptime = datetime.strptime
+    monkeypatch.setattr(live_readiness, "datetime", clock)
     return live_readiness.main()
 
 
@@ -44,6 +95,68 @@ def test_readiness_passes_read_only_checks_without_placing_orders(monkeypatch, c
     assert "[BLOCKED]" in output  # fail-closed guards are off by default
     assert "UNVERIFIED" in output
     assert "no orders are placed" in output.lower()
+    assert "index=NIFTY spot_segment=IDX_I derivative_segment=NSE_FNO" in output
+    client.expiry_list.assert_called_once_with(25, "IDX_I")
+    client.option_chain.assert_called_once_with(25, "IDX_I", EXPIRY)
+    client.quote_data.assert_called_once_with({"IDX_I": [25], "NSE_FNO": [58872, 12345, 12346]})
+
+
+def test_readiness_rejects_empty_successful_quote(monkeypatch, capsys):
+    client = ready_client()
+    client.quote_data.return_value = {"status": "success", "data": {}}
+    assert run_main(monkeypatch, client) == 1
+    assert "quote price or futures volume missing or invalid" in capsys.readouterr().out
+    client.place_order.assert_not_called()
+
+
+def test_readiness_rejects_stale_futures_quote(monkeypatch, capsys):
+    client = ready_client()
+    future = client.quote_data.return_value["data"]["data"]["NSE_FNO"]["58872"]
+    future["last_trade_time"] = (NOW - timedelta(seconds=31)).strftime("%d/%m/%Y %H:%M:%S")
+    assert run_main(monkeypatch, client) == 1
+    assert "Futures last-trade timestamp stale" in capsys.readouterr().out
+
+
+def test_readiness_rejects_invalid_chain_without_disclosing_vendor_error(monkeypatch, capsys):
+    client = ready_client()
+    client.option_chain.side_effect = RuntimeError("sensitive-placeholder")
+    assert run_main(monkeypatch, client) == 1
+    assert "sensitive-placeholder" not in capsys.readouterr().out
+    client.place_order.assert_not_called()
+
+
+def test_readiness_rejects_malformed_option_chain(monkeypatch, capsys):
+    client = ready_client()
+    client.option_chain.return_value = {"status": "success", "data": {"data": {}}}
+    assert run_main(monkeypatch, client) == 1
+    assert "Option chain missing or malformed" in capsys.readouterr().out
+    client.quote_data.assert_not_called()
+
+
+def test_readiness_rejects_mismatched_contract_master(monkeypatch, capsys):
+    client = ready_client()
+    master = instrument_master()
+    master.loc[master["SEM_SMST_SECURITY_ID"] == "12345", "SEM_OPTION_TYPE"] = "PE"
+    monkeypatch.setitem(run_main.__globals__, "instrument_master", lambda: master)
+    assert run_main(monkeypatch, client) == 1
+    assert "[FAIL] Market data" in capsys.readouterr().out
+    client.quote_data.assert_not_called()
+
+
+def test_readiness_rate_limit_fails_closed(monkeypatch, capsys):
+    client = ready_client()
+    client.quote_data.return_value = {"status": "failure", "remarks": {"error_code": "RL001"}}
+    assert run_main(monkeypatch, client) == 1
+    assert "DhanRateLimitError" in capsys.readouterr().out
+    client.place_order.assert_not_called()
+
+
+def test_readiness_rejects_stale_option_quote(monkeypatch, capsys):
+    client = ready_client()
+    quote = client.quote_data.return_value["data"]["data"]["NSE_FNO"]["12345"]
+    quote["last_trade_time"] = (NOW - timedelta(seconds=31)).strftime("%d/%m/%Y %H:%M:%S")
+    assert run_main(monkeypatch, client) == 1
+    assert "CE option quote rejected: LTT_STALE" in capsys.readouterr().out
 
 
 def test_readiness_fails_when_profile_mismatches(monkeypatch, capsys):
