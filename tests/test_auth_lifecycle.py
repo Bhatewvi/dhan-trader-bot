@@ -346,6 +346,7 @@ def test_env_token_overwrite_deduplicates_and_preserves_other_lines(monkeypatch,
     text = env_file.read_text(encoding="utf-8")
     assert text.count("DHAN_ACCESS_TOKEN=") == 1
     assert "DHAN_ACCESS_TOKEN=new-token\n" in text
+    assert b"DHAN_ACCESS_TOKEN=new-token\n" in env_file.read_bytes()
     assert "old-token" not in text
     assert "# preserved\nOTHER=value  \n" in text
     assert "AFTER=keep\n" in text

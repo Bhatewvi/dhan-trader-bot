@@ -198,3 +198,24 @@ def test_batch_option_eight_runs_readiness_check(tmp_path):
     assert f'ARGS: -3.13 -u "{tmp_path}\\live_readiness.py"' in result.stdout
     assert "No orders are placed" in result.stdout
     assert result.returncode == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_batch_option_nine_runs_multi_index_validation(tmp_path, exit_code):
+    shutil.copyfile(
+        Path(__file__).parents[1] / "run_trader_BANknifty.bat", tmp_path / "run_trader.bat"
+    )
+    (tmp_path / "py.cmd").write_text(
+        f"@echo off\r\necho ARGS: %*\r\nexit /b {exit_code}\r\n", encoding="ascii"
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(tmp_path) + os.pathsep + env["PATH"]
+    result = subprocess.run(
+        [os.environ["COMSPEC"], "/d", "/c", "run_trader.bat"],
+        cwd=tmp_path, env=env, input="9\n\n", capture_output=True,
+        text=True, timeout=20,
+    )
+    assert f'ARGS: -3.13 -u "{tmp_path}\\scripts\\validate_token.py"' in result.stdout
+    assert "No orders are placed" in result.stdout
+    assert result.returncode == exit_code
