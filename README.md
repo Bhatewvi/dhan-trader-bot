@@ -586,7 +586,8 @@ The authentication module supports:
 - A monotonic minimum 65-second gap between token-generation/renewal attempts,
   including failed attempts; fast data retries never bypass this cooldown.
 - Atomic `.dhan_token.json` persistence.
-- Optional atomic `DHAN_ACCESS_TOKEN` update in `.env`.
+- Optional atomic `DHAN_ACCESS_TOKEN` update in `.env` when
+  `DHAN_PERSIST_TOKEN_TO_ENV=true`; duplicate assignments are collapsed.
 
 Renewed credentials are stored atomically in `.dhan_token.json`. This file and
 `.env` are git-ignored. Live CLI preflight checks token lifecycle only after all
