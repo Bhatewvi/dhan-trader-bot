@@ -584,6 +584,18 @@ automatically. Live broker recovery and account-wide performance remain
 
 ### Token lifecycle
 
+Menu option 9 runs the BANKNIFTY workspace's `scripts\validate_token.py` for
+all three workspaces. It requires PAPER guards and matching shared lock
+directories before any refresh. It serializes option-9 authentication attempts,
+atomically updates each local token and the account-scoped shared state, and
+checks profiles, funds, master contracts and option chains. Shared state contains
+an access token and must be protected as a credential. Other authentication
+paths do not use this lock. The last successful shared token takes precedence over
+a differing local token; after rejection, a newly updated local token may be
+verified and adopted. Rejected renewal requires waiting at least 65 seconds
+before retrying PIN/TOTP generation. The check does not verify quote freshness
+or place orders, and cannot update the shell that launched the menu.
+
 The authentication module supports:
 
 - JWT `exp` and explicit `expiryTime` introspection.
@@ -592,7 +604,7 @@ The authentication module supports:
 - Bounded transient retries for transport, `429`, and `5xx` failures.
 - TOTP access-token generation through `POST /app/generateAccessToken` with
   Dhan's required query parameters. These include credentials and must not be logged.
-- Profile verification through `GET /v2/profile`.
+- Profile verification through `GET /v2/profile`, requiring a matching client ID.
 - Process-wide single-flight token caching and login/renewal locking.
 - A monotonic minimum 65-second gap between token-generation/renewal attempts,
   including failed attempts; fast data retries never bypass this cooldown.
@@ -606,6 +618,8 @@ live mode guards pass.
 
 Live token operations do not change `TRADING_MODE`, live order authorization,
 feed validation, or order-guard validation.
+`ensure_access_token(allow_fresh_totp=True)` can generate a token when one is
+missing and credentials are configured; the default does not generate one.
 
 If Dhan rejects the token at `paper_live.py` startup, the paper runner
 automatically generates, verifies, and saves a fresh token when `DHAN_PIN` and
