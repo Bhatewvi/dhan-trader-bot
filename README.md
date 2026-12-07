@@ -606,6 +606,18 @@ automatically. Live broker recovery and account-wide performance remain
 
 ### Token lifecycle
 
+Menu option 9 runs the BANKNIFTY workspace's `scripts\validate_token.py` for
+all three workspaces. It requires PAPER guards and matching shared lock
+directories before any refresh. It serializes option-9 authentication attempts,
+atomically updates each local token and the account-scoped shared state, and
+checks profiles, funds, master contracts and option chains. Shared state contains
+an access token and must be protected as a credential. Other authentication
+paths do not use this lock. The last successful shared token takes precedence over
+a differing local token; after rejection, a newly updated local token may be
+verified and adopted. Rejected renewal requires waiting at least 65 seconds
+before retrying PIN/TOTP generation. The check does not verify quote freshness
+or place orders, and cannot update the shell that launched the menu.
+
 The authentication module supports:
 
 - JWT `exp` and explicit `expiryTime` introspection.
