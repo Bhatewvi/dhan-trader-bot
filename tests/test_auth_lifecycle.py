@@ -59,6 +59,47 @@ def test_missing_and_unparseable_states():
     )[0] == auth.TokenState.UNPARSEABLE_EXP
 
 
+@pytest.mark.parametrize("profile", [{}, {"dhanClientId": "different-client"}])
+def test_generation_never_persists_unmatched_profile(monkeypatch, profile):
+    http = Mock(side_effect=[(200, {"accessToken": "new-token"}), (200, profile)])
+    monkeypatch.setattr(auth, "_http_json", http)
+    save = Mock()
+    monkeypatch.setattr(auth, "save_credentials", save)
+    with pytest.raises(auth.NonRetryableAuthError, match="profile"):
+        auth.generate_fresh_token("client", "test-pin", "123456")
+    save.assert_not_called()
+
+
+def test_renewal_never_persists_conflicting_response_identity(monkeypatch):
+    credentials = auth.DhanCredentials("client", "active-token")
+    http = Mock(side_effect=[
+        (200, {"accessToken": "new-token", "dhanClientId": "different-client"}),
+        (200, {"dhanClientId": "client"}),
+    ])
+    monkeypatch.setattr(auth, "_http_json", http)
+    save = Mock()
+    monkeypatch.setattr(auth, "save_credentials", save)
+    with pytest.raises(auth.NonRetryableAuthError, match="identity"):
+        auth.renew_active_token(credentials)
+    save.assert_not_called()
+
+
+@pytest.mark.parametrize("existing", [None, ""])
+def test_missing_token_can_use_explicitly_enabled_generation(monkeypatch, existing):
+    monkeypatch.setenv("DHAN_CLIENT_ID", "client")
+    monkeypatch.setattr(
+        auth, "load_credentials",
+        lambda: None if existing is None else auth.DhanCredentials("client", existing),
+    )
+    fresh = auth.DhanCredentials("client", "new-token")
+    generate = Mock(return_value=fresh)
+    monkeypatch.setattr(auth, "generate_fresh_token", generate)
+    with pytest.raises(auth.AuthError):
+        auth.ensure_access_token()
+    assert auth.ensure_access_token(allow_fresh_totp=True) == fresh
+    generate.assert_called_once_with(client_id="client")
+
+
 def test_explicit_credentials_are_checked_instead_of_environment_token(monkeypatch):
     now = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
     monkeypatch.setenv("DHAN_ACCESS_TOKEN", _jwt(now + timedelta(hours=2)))
@@ -101,7 +142,7 @@ def test_active_token_renewal_uses_headers_profile_and_persists(monkeypatch):
                 "dhanClientId": "client",
             }
         if url.endswith("/v2/profile"):
-            return 200, {"status": "success"}
+            return 200, {"dhanClientId": "client"}
         raise AssertionError("unexpected URL")
 
     monkeypatch.setattr(auth, "_http_json", fake_http)
@@ -191,7 +232,7 @@ def test_totp_generation_and_profile(monkeypatch):
         if urlsplit(url).path == "/app/generateAccessToken":
             return 200, {"accessToken": new_token, "expiryTime": "12h"}
         if url.endswith("/v2/profile"):
-            return 200, {"status": "success"}
+            return 200, {"dhanClientId": "client"}
         raise AssertionError("unexpected URL")
 
     monkeypatch.setattr(auth, "_http_json", fake_http)

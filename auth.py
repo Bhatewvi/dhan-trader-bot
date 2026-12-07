@@ -472,6 +472,8 @@ def verify_profile(client_id: str, access_token: str) -> dict:
         raise NonRetryableAuthError(
             f"Dhan profile verification failed (HTTP {status}{code_suffix})"
         )
+    if str(parsed.get("dhanClientId", "")) != client_id:
+        raise NonRetryableAuthError("Dhan profile identity is missing or does not match")
     return parsed
 
 
@@ -663,12 +665,11 @@ def _renew_active_token(
         response_data = parsed.get("data")
         if not isinstance(response_data, dict):
             response_data = {}
+        response_client = parsed.get("dhanClientId") or response_data.get("dhanClientId")
+        if response_client is not None and str(response_client) != credentials.client_id:
+            raise NonRetryableAuthError("Dhan renewal identity does not match")
         renewed = DhanCredentials(
-            client_id=(
-                parsed.get("dhanClientId")
-                or response_data.get("dhanClientId")
-                or credentials.client_id
-            ),
+            client_id=credentials.client_id,
             access_token=access_token,
             expiry=expiry,
         )
@@ -692,9 +693,13 @@ def ensure_access_token(
             if token and client_id:
                 credentials = DhanCredentials(client_id, token)
         if credentials is None:
+            if allow_fresh_totp and client_id:
+                return generate_fresh_token(client_id=client_id)
             raise AuthError("No Dhan credentials are available")
 
         state, _expiry, _remaining = inspect_token_state(credentials, now=now)
+        if state == TokenState.MISSING and allow_fresh_totp:
+            return generate_fresh_token(client_id=credentials.client_id)
         if token_rejected(credentials.access_token):
             if allow_fresh_totp:
                 return recover_access_token(
