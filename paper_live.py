@@ -56,6 +56,8 @@ from config import (
     PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST,
     PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
+    PAPER_LIVE_REQUIRE_TREND_ALIGNMENT,
+    PAPER_LIVE_PREVIOUS_BAR_BREAKOUT,
     PAPER_LIVE_STEP_TRAIL_ENABLED,
     PAPER_LIVE_STOP_COOLDOWN_SECONDS,
     PAPER_LIVE_TRADING_WINDOWS,
@@ -693,11 +695,29 @@ def signal_side(indicators):
     close, ema, rsi, vwap = (
         indicators["close"], indicators["ema_9"], indicators["rsi"], indicators["vwap"]
     )
-    if close > ema and close > vwap and rsi > RSI_OVERBOUGHT:
+    trend_up = not PAPER_LIVE_REQUIRE_TREND_ALIGNMENT or (close > ema and close > vwap)
+    trend_down = not PAPER_LIVE_REQUIRE_TREND_ALIGNMENT or (close < ema and close < vwap)
+    if trend_up and rsi > RSI_OVERBOUGHT:
         return "ce"
-    if close < ema and close < vwap and rsi < RSI_OVERSOLD:
+    if trend_down and rsi < RSI_OVERSOLD:
         return "pe"
     return None
+
+
+def previous_bar_breakout_confirmed(side, indicators, previous_candle):
+    if side not in {"ce", "pe"} or not isinstance(previous_candle, dict):
+        return False
+    try:
+        close = float(indicators["close"])
+        previous_high = float(previous_candle.get("High", previous_candle.get("high")))
+        previous_low = float(previous_candle.get("Low", previous_candle.get("low")))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    if not all(math.isfinite(value) for value in (close, previous_high, previous_low)):
+        return False
+    if previous_low > previous_high:
+        return False
+    return close > previous_high if side == "ce" else close < previous_low
 
 
 def _is_banknifty_symbol(symbol):
@@ -1269,7 +1289,9 @@ class PaperLive:
                 return (now - stopped).total_seconds() < PAPER_LIVE_STOP_COOLDOWN_SECONDS
         return False
 
-    def maybe_enter(self, indicators, now, previous_indicators=None, atr=None):
+    def maybe_enter(
+        self, indicators, now, previous_indicators=None, atr=None, previous_candle=None
+    ):
         if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
             return
         entry_check_now = datetime.now(IST)
@@ -1288,9 +1310,23 @@ class PaperLive:
         side = signal_side(indicators)
         if side is None:
             return
+        if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT and not previous_bar_breakout_confirmed(
+            side, indicators, previous_candle
+        ):
+            self.entry_skip_notice(
+                ("previous_bar_breakout", side, entry_check_now.isoformat()),
+                "PAPER_ENTRY_SKIPPED reason=PREVIOUS_BAR_BREAKOUT_NOT_CONFIRMED "
+                f"side={side.upper()}",
+            )
+            return
         if (PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION
                 and signal_side(previous_indicators) == side):
             return
+        entry_setup = "RSI"
+        if PAPER_LIVE_REQUIRE_TREND_ALIGNMENT:
+            entry_setup += "+EMA9_VWAP"
+        if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT:
+            entry_setup += "+PREVIOUS_BAR_BREAKOUT"
         stop_points, target_points = STOP_LOSS_POINTS, TARGET_POINTS
         if PAPER_LIVE_ATR_STOP_MULTIPLIER:
             if atr is None:
@@ -1411,8 +1447,13 @@ class PaperLive:
             "state": "BASE_OPEN", "_pyramid_lock": False,
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
+            "entry_setup": entry_setup,
             "entry_quote": quote_details,
             "entry_indicators": {key: float(indicators[key]) for key in ("close", "ema_9", "vwap", "rsi")},
+            "mfe_points": "NOT_OBSERVED",
+            "mae_points": "NOT_OBSERVED",
+            "tick_level_fill_slippage": "NOT_OBSERVED",
+            "broker_fees": "UNVERIFIED",
             "strike_selection": selection,
             "entry_controls": {
                 "stop_cooldown_seconds": PAPER_LIVE_STOP_COOLDOWN_SECONDS,
@@ -1438,6 +1479,8 @@ class PaperLive:
                     format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS
                 ],
                 "require_signal_transition": PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
+                "require_trend_alignment": PAPER_LIVE_REQUIRE_TREND_ALIGNMENT,
+                "previous_bar_breakout": PAPER_LIVE_PREVIOUS_BAR_BREAKOUT,
                 "atr_stop_multiplier": PAPER_LIVE_ATR_STOP_MULTIPLIER,
                 "atr_target_multiplier": PAPER_LIVE_ATR_TARGET_MULTIPLIER,
                 "step_trail_enabled": self.banknifty_trailing_enabled(),
@@ -1467,6 +1510,7 @@ class PaperLive:
                 "expiry": metadata["expiry"],
                 **expiry_context,
                 "expiry_cycle": expiry_cycle,
+                "entry_setup": self.position["entry_setup"],
                 "entry_indicators": self.position["entry_indicators"],
             }, separators=(",", ":"), allow_nan=False),
         )
@@ -1696,7 +1740,11 @@ class PaperLive:
                 if PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION and len(frame) > 1 else None
             )
             atr = latest_atr(frame) if PAPER_LIVE_ATR_STOP_MULTIPLIER else None
-            self.maybe_enter(indicators, now, previous, atr)
+            previous_candle = (
+                frame.iloc[-2].to_dict()
+                if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT and len(frame) > 1 else None
+            )
+            self.maybe_enter(indicators, now, previous, atr, previous_candle)
         self.last_candle = latest
         self.report["last_completed_candle"] = latest.isoformat()
         self.persist()

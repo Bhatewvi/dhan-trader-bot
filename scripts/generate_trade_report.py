@@ -272,6 +272,9 @@ def normalize_trade(row: dict, index: str | None, source: str, notes: list[str])
     broker_fees = optional(first(fee_metadata, "total", "total_charges") if fee_metadata else
                            row.get("fees"), "broker fees")
     indicators = object_dict(row.get("entry_indicators"))
+    setup = str(first(row, "entry_setup") or controls.get("entry_setup") or NOT_OBSERVED)
+    if setup != NOT_OBSERVED and not re.fullmatch(r"[A-Za-z0-9_+.-]{1,60}", setup):
+        setup = UNVERIFIED
     def quote_age(label: str, observed: datetime) -> tuple[Decimal | None, str]:
         details = object_dict(row.get(label + "_quote"))
         age = optional(details.get("ltt_age_seconds"), label + " LTT age")
@@ -301,6 +304,7 @@ def normalize_trade(row: dict, index: str | None, source: str, notes: list[str])
         "leg_count": len(row.get("tranches", [])) if isinstance(row.get("tranches"), list) else 1,
         "blended_average_price": optional(row.get("blended_average_price"), "blended average price"),
         "pyramid_enabled": bool(controls.get("pyramid_enabled", False)),
+        "entry_setup": setup,
         "mfe_points": optional(row.get("mfe_points"), "MFE"),
         "mae_points": optional(row.get("mae_points"), "MAE"),
         "entry_ema": optional(first(indicators, "ema_9", "ema"), "EMA"),
@@ -510,6 +514,74 @@ def summarize(trades: list[Trade]) -> dict[str, Cell]:
     }
 
 
+def setup_breakdowns(trades: list[Trade]) -> list[dict[str, Cell]]:
+    grouped: dict[tuple[str, str], list[Trade]] = defaultdict(list)
+    for trade in trades:
+        setup = trade.observations.get("entry_setup", NOT_OBSERVED)
+        grouped[(trade.index, str(setup or NOT_OBSERVED))].append(trade)
+
+    rows = []
+    for (index, setup), group in sorted(grouped.items()):
+        wins = [trade for trade in group if trade.gross_pnl > 0]
+        losses = [trade for trade in group if trade.gross_pnl < 0]
+        fees_complete = all(trade.fees is not None for trade in group)
+        costs = [trade.fees["total"] for trade in group if trade.fees is not None]
+        avg_cost = average(costs) if fees_complete else UNVERIFIED
+        net_values = [trade.estimated_net for trade in group]
+        if fees_complete:
+            net_wins = [value for value in net_values if value is not None and value > 0]
+            net_losses = [value for value in net_values if value is not None and value < 0]
+            net_equity = peak = drawdown = ZERO
+            for value in sorted(
+                zip(group, net_values),
+                key=lambda pair: (pair[0].exit_time, pair[0].entry_time, pair[0].security_id),
+            ):
+                net_equity += value[1] or ZERO
+                peak = max(peak, net_equity)
+                drawdown = max(drawdown, peak - net_equity)
+            avg_net_win = average(net_wins) if net_wins else NOT_OBSERVED
+            avg_net_loss = average(net_losses) if net_losses else NOT_OBSERVED
+            net_win_rate: Cell = money(Decimal(len(net_wins) * 100) / len(group))
+            net_expectancy = average([value for value in net_values if value is not None])
+            net_drawdown: Cell = drawdown
+        else:
+            avg_net_win = avg_net_loss = net_win_rate = net_expectancy = net_drawdown = UNVERIFIED
+
+        gross_win = average([trade.gross_pnl for trade in wins])
+        gross_loss = average([-trade.gross_pnl for trade in losses])
+        breakeven = (
+            money((gross_loss + avg_cost) / (gross_win + gross_loss) * 100)
+            if isinstance(avg_cost, Decimal) and gross_win is not None
+            and gross_loss is not None and gross_win + gross_loss > 0
+            else UNVERIFIED
+        )
+        spreads = [trade.spread_points for trade in group if trade.spread_points is not None]
+        spread_bps = [
+            trade.spread_bps for trade in group if trade.spread_bps is not None
+        ]
+        rows.append({
+            "index": index,
+            "entry_setup": setup,
+            "trades": len(group),
+            "win_rate_percent": money(Decimal(len(wins) * 100) / len(group)),
+            "estimated_net_win_rate_percent": net_win_rate,
+            "average_net_win_rupees": avg_net_win,
+            "average_net_loss_rupees": avg_net_loss,
+            "average_round_trip_cost_rupees": avg_cost,
+            "net_expectancy_rupees": net_expectancy,
+            "net_drawdown_rupees": net_drawdown,
+            "average_entry_spread_points": average(spreads) if spreads else NOT_OBSERVED,
+            "average_entry_spread_bps": average(spread_bps) if spread_bps else NOT_OBSERVED,
+            "entry_spread_coverage": f"{len(spreads)}/{len(group)}",
+            "stop_loss_frequency_percent": money(
+                Decimal(sum(trade.exit_reason == "STOP_LOSS" for trade in group) * 100)
+                / len(group)
+            ),
+            "cost_adjusted_breakeven_win_rate_percent": breakeven,
+        })
+    return rows
+
+
 def display(value: Cell) -> str:
     if value is None:
         return NOT_OBSERVED
@@ -704,6 +776,29 @@ def report_markdown(data: ReportData, period: str) -> str:
                 "estimated_charges", "estimated_net_pnl",
             }
         ]),
+        "### Per-setup breakdown",
+        "Rows are grouped by index and recorded entry setup. Net P&L, round-trip costs and "
+        "drawdown use the estimated fee schedule only; broker fees and tick slippage remain "
+        "UNVERIFIED/NOT_OBSERVED when not explicitly confirmed. Cost-adjusted breakeven is "
+        "(L + C) / (W + L), where W and L are average gross winning/loss rupees and C is "
+        "average estimated round-trip cost; it is descriptive, not a forecast.",
+        markdown_table(
+            ["Index", "Entry setup", "Trades", "Gross win rate (%)",
+             "Estimated net win rate (%)", "Average net win INR",
+             "Average net loss INR", "Average round-trip cost INR", "Net expectancy INR",
+             "Net drawdown INR", "Average entry spread points", "Average entry spread bps",
+             "Spread coverage", "STOP_LOSS frequency (%)",
+             "Cost-adjusted breakeven win rate (%)"],
+            [[row[key] for key in (
+                "index", "entry_setup", "trades", "win_rate_percent",
+                "estimated_net_win_rate_percent",
+                "average_net_win_rupees", "average_net_loss_rupees",
+                "average_round_trip_cost_rupees", "net_expectancy_rupees",
+                "net_drawdown_rupees", "average_entry_spread_points",
+                "average_entry_spread_bps", "entry_spread_coverage",
+                "stop_loss_frequency_percent", "cost_adjusted_breakeven_win_rate_percent",
+            )] for row in setup_breakdowns(data.trades)],
+        ),
         "### Estimated statutory and brokerage breakdown (INR)",
         markdown_table(["Index", *FEE_COLUMNS], [
             [name] + [sum((trade.fees[key] for trade in trades if trade.fees is not None), ZERO)

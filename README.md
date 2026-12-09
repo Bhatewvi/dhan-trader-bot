@@ -63,9 +63,10 @@ Markdown files are created exclusively under
 
 Every batch invocation automatically builds the workbook from freshly scanned
 artifacts, without a separate conversion step or CSV intermediate. Existing
-reports are preserved. The 16 tabs include a dashboard with charts, performance,
+reports are preserved. The 17 tabs include a dashboard with charts, performance,
 fees, diagnosis, re-entries, stop quality, optimization experiments, exit reasons,
-strike/time/hold breakdowns, data quality, two ledgers and an equity curve.
+strike/time/hold breakdowns, per-index/setup performance, data quality, two ledgers
+and an equity curve.
 Excel uses native numeric values and IST datetimes, filters and frozen panes;
 source text is literal rather than executable formulas. Empty filters produce
 header-only ledgers. Missing observations stay `NOT_OBSERVED`, and cumulative
@@ -133,11 +134,17 @@ All three projects support these optional controls; none is enabled by this audi
 | `PAPER_LIVE_ITM_STEPS` | `0` | Existing ATM baseline; positive steps select lower CE/higher PE available strikes. At chain boundaries steps clamp, but the result must be ITM. |
 | `PAPER_LIVE_EXPIRY_ITM_STEPS` | `0` | Optional expiry-day ITM steps; `0` keeps the normal `PAPER_LIVE_ITM_STEPS`. |
 | `PAPER_LIVE_SKIP_EXPIRY_DAY` | `false` | When enabled, blocks new entries for the active expiry day; protective exits continue. |
+| `PAPER_LIVE_REQUIRE_TREND_ALIGNMENT` | `true` | Preserves current close/EMA9/VWAP alignment; PAPER-only A/B switch. |
+| `PAPER_LIVE_PREVIOUS_BAR_BREAKOUT` | `false` | Optional entry filter: completed CE signal close above the previous completed bar high, or PE close below its low. |
 
 Paper entries and exits record the broker-listed contract's DTE, expiry-day flag,
 weekday, and observed entry indicators. Missing historical expiry context is
 `NOT_OBSERVED`. Each index process has a transient-data circuit breaker; while
 open it skips non-protective data requests, but protective option quotes remain eligible.
+The workbook's Setup Breakdown groups recorded entry setups per index and reports
+gross win rate, estimated net averages/expectancy/cost/drawdown, spread, stop-loss
+frequency and `(L + C) / (W + L)` cost-adjusted breakeven. Estimated fees are not
+broker-confirmed; missing setup/market telemetry remains `NOT_OBSERVED`.
 
 Existing same-contract stop cooldown, consecutive-loss limit, `MAX_DAILY_LOSS`,
 stop-losses and entry windows remain intact. Caps are per workspace/index, not

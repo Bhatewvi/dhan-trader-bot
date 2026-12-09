@@ -22,18 +22,18 @@ SHEETS = (
     "Dashboard", "Read Me", "Performance", "Fees", "Diagnosis", "Re-entries",
     "Stop Quality", "Optimization Plan", "Exit Reasons", "Strike Analysis",
     "Time Windows", "Hold Durations", "Data Quality", "Trade Ledger",
-    "Detailed Ledger", "Equity Curve",
+    "Detailed Ledger", "Equity Curve", "Setup Breakdown",
 )
 TEXT_FIELDS = {
     "index", "security_id", "expiry", "side", "exit_reason", "fee_basis", "gross_basis",
     "broker_net_status", "broker_fee_status", "entry_ltt_age_basis", "exit_ltt_age_basis",
-    "source", "session_window", "hold_bucket",
+    "source", "session_window", "hold_bucket", "entry_setup",
 }
 COMPACT_FIELDS = (
     "entry_time_ist", "exit_time_ist", "index", "security_id", "strike", "side",
     "quantity", "hold_minutes", "entry_price", "exit_price", "exit_reason", "gross_pnl",
     "estimated_charges", "estimated_net_pnl", "stop_overshoot_points",
-    "stop_overshoot_rupees", "broker_net_status",
+    "stop_overshoot_rupees", "broker_net_status", "entry_setup",
 )
 
 
@@ -205,6 +205,7 @@ class ReportBook:
             "Basis and limitations": "Read Me",
             "Portfolio and per-index summary": "Dashboard",
             "Detailed performance metrics": "Performance",
+            "Per-setup breakdown": "Setup Breakdown",
             "Estimated statutory and brokerage breakdown (INR)": "Fees",
             "Loss Root-Cause & Optimization Diagnosis": "Diagnosis",
             "Next observed same-index entry after a loss (same IST day)": "Re-entries",

@@ -64,6 +64,40 @@ def test_half_rupee_taxes_round_half_up_and_gst_uses_displayed_components():
         report.estimate_fees(Decimal("100"), Decimal("100"), 0, "NSE_FNO")
 
 
+def test_setup_breakdown_reports_estimated_net_metrics_and_cost_adjusted_breakeven():
+    notes = []
+    setup = "RSI+EMA9_VWAP"
+    winner = report.normalize_trade(trade(
+        entry_setup=setup, entry_price=200, exit_price=201, quantity=100,
+        gross_pnl=100, exit_reason="TARGET",
+        entry_time="2026-12-04T10:00:00+05:30",
+        exit_time="2026-12-04T10:10:00+05:30",
+    ), "NIFTY", "winner", notes)
+    loser = report.normalize_trade(trade(
+        entry_setup=setup, entry_price=200, exit_price=199, quantity=100,
+        gross_pnl=-100, exit_reason="STOP_LOSS",
+        entry_time="2026-12-04T10:10:00+05:30",
+        exit_time="2026-12-04T10:20:00+05:30",
+    ), "NIFTY", "loser", notes)
+
+    row = report.setup_breakdowns([winner, loser])[0]
+    average_cost = report.money((winner.fees["total"] + loser.fees["total"]) / 2)
+    assert row["entry_setup"] == setup
+    assert row["trades"] == 2
+    assert row["win_rate_percent"] == Decimal("50.00")
+    assert row["average_net_win_rupees"] == winner.estimated_net
+    assert row["average_net_loss_rupees"] == loser.estimated_net
+    assert row["average_round_trip_cost_rupees"] == average_cost
+    assert row["net_expectancy_rupees"] == report.money(
+        (winner.estimated_net + loser.estimated_net) / 2
+    )
+    assert row["stop_loss_frequency_percent"] == Decimal("50.00")
+    assert row["cost_adjusted_breakeven_win_rate_percent"] == report.money(
+        (Decimal("100") + average_cost) / Decimal("200") * 100
+    )
+    assert winner.ledger()["entry_setup"] == setup
+
+
 @pytest.fixture
 def workspaces(tmp_path):
     return {index: tmp_path / index for index in report.INDICES}
@@ -102,16 +136,19 @@ def test_multi_workspace_aggregation_and_read_only_exports(workspaces, tmp_path)
     markdown = markdown_path.read_text(encoding="utf-8")
     assert "533.00" in markdown and "NOT_OBSERVED" in markdown
     assert "ESTIMATED_DHAN_2026_SCHEDULE" in markdown
+    assert "Per-setup breakdown" in markdown
+    assert "(L + C) / (W + L)" in markdown
     assert "Observed closed-trade midday entries: **0**" in markdown
     assert excel_path.suffix == ".xlsx"
     assert not list(excel_path.parent.glob("*.csv"))
     book = load_workbook(excel_path)
-    assert len(book.sheetnames) == 16
+    assert len(book.sheetnames) == 17
     assert len(book["Dashboard"]._charts) == 2
     assert book["Dashboard"]["A6"].value == 3
     for column, key in (("G", "gross_pnl"), ("H", "estimated_charges"), ("I", "estimated_net_pnl")):
         assert Decimal(str(book["Dashboard"][column + "15"].value)) == summary[key]
     assert book["Trade Ledger"].tables
+    assert book["Setup Breakdown"].tables
     assert book["Trade Ledger"].freeze_panes == "D7"
     assert book["Trade Ledger"]["A7"].value == datetime(2026, 12, 4, 9, 25)
     assert book["Trade Ledger"]["N7"].value == 1901.39
@@ -311,7 +348,7 @@ raise SystemExit(main(['--date','2026-12-04','--index','NIFTY','--output-dir',sy
 def test_excel_empty_selection_and_unknown_fee_equity_do_not_invent_values(workspaces, tmp_path):
     _, empty_path = report.export_reports(report.ReportData(), tmp_path, "empty")
     empty = load_workbook(empty_path)
-    assert len(empty.sheetnames) == 16
+    assert len(empty.sheetnames) == 17
     assert empty["Dashboard"]["A6"].value == empty["Dashboard"]["J6"].value == 0
     assert empty["Trade Ledger"].max_row == empty["Equity Curve"].max_row == 6
     assert not empty["Trade Ledger"].tables
@@ -325,7 +362,7 @@ def test_excel_empty_selection_and_unknown_fee_equity_do_not_invent_values(works
     data.trades[0].sources = ["=1+1"]
     _, path = report.export_reports(data, tmp_path, "mixed known/unknown fees")
     book = load_workbook(path)
-    assert len(book.sheetnames) == 16 and len(book["Dashboard"]._charts) == 2
+    assert len(book.sheetnames) == 17 and len(book["Dashboard"]._charts) == 2
     assert book["Dashboard"]["J6"].value == report.UNVERIFIED
     source_column = list(data.trades[0].ledger()).index("source") + 1
     assert book["Detailed Ledger"].cell(7, source_column).value == "=1+1"
@@ -370,7 +407,7 @@ def test_batch_sets_location_generates_excel_and_preserves_cli_failure(tmp_path)
     assert "Excel:" in completed.stdout and "index=ALL" in next(output.glob("*.md")).read_text()
     assert len(list(output.glob("*.xlsx"))) == 1 and not list(output.glob("*.csv"))
     book = load_workbook(next(output.glob("*.xlsx")))
-    assert len(book.sheetnames) == 16 and book["Dashboard"]["A6"].value == 0
+    assert len(book.sheetnames) == 17 and book["Dashboard"]["A6"].value == 0
     book.close()
     failed = subprocess.run(
         f'"{os.environ["COMSPEC"]}" /d /s /c ""{launcher}" --unknown-option"',
