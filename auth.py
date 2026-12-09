@@ -38,7 +38,7 @@ from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from dhan_rate_limiter import create_dhan_context, paced_call
 
 try:
@@ -910,12 +910,14 @@ def totp_login() -> DhanCredentials:
         print("Error: PIN is required")
         sys.exit(1)
 
-    totp = os.getenv("DHAN_TOTP_CODE", "").strip()
-    if not totp:
-        totp = input("TOTP (from authenticator app): ").strip()
-    if not totp:
-        print("Error: TOTP is required")
-        sys.exit(1)
+    totp = None
+    if not os.getenv("DHAN_TOTP_SECRET", "").strip():
+        totp = os.getenv("DHAN_TOTP_CODE", "").strip()
+        if not totp:
+            totp = input("TOTP (from authenticator app): ").strip()
+        if not totp:
+            print("Error: TOTP is required")
+            sys.exit(1)
 
     print()
     print("Generating access token...")
@@ -1036,6 +1038,7 @@ Examples:
     elif args.renew:
         renew_token()
     elif args.totp:
+        load_dotenv(dotenv_path=TOKEN_FILE.parent / ".env", override=False)
         totp_login()
     else:
         oauth_login()

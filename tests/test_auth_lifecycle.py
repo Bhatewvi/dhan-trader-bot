@@ -218,6 +218,51 @@ def test_totp_generation_and_profile(monkeypatch):
     assert seen[0][2] is None
 
 
+@pytest.mark.parametrize("configured_code", ["", "111111"])
+def test_totp_cli_loads_project_env_and_prefers_secret(monkeypatch, tmp_path, configured_code):
+    (tmp_path / ".env").write_text(
+        "DHAN_CLIENT_ID=client\nDHAN_PIN=test-pin\n"
+        f"DHAN_TOTP_SECRET=test-secret\nDHAN_TOTP_CODE={configured_code}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "0")
+    monkeypatch.setattr("sys.argv", ["auth.py", "--totp"])
+    monkeypatch.setattr(auth, "_totp_code", lambda _: "654321")
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("unexpected prompt")))
+    requests = []
+
+    def fake_http(method, url, **kwargs):
+        requests.append((method, url))
+        if urlsplit(url).path == "/app/generateAccessToken":
+            return 200, {"accessToken": "new-token"}
+        return 200, {"dhanClientId": "client"}
+
+    monkeypatch.setattr(auth, "_http_json", fake_http)
+    auth.main()
+
+    assert parse_qs(urlsplit(requests[0][1]).query) == {
+        "dhanClientId": ["client"], "pin": ["test-pin"], "totp": ["654321"],
+    }
+
+
+def test_totp_cli_preserves_environment_and_prompts_without_code(monkeypatch, tmp_path):
+    (tmp_path / ".env").write_text(
+        "DHAN_CLIENT_ID=file-client\nDHAN_PIN=test-pin\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "0")
+    monkeypatch.setenv("DHAN_CLIENT_ID", "environment-client")
+    monkeypatch.setattr("sys.argv", ["auth.py", "--totp"])
+    monkeypatch.setattr("builtins.input", Mock(return_value="012345"))
+    generate = Mock(return_value=auth.DhanCredentials("environment-client", "new-token"))
+    monkeypatch.setattr(auth, "generate_fresh_token", generate)
+
+    auth.main()
+
+    generate.assert_called_once_with(
+        client_id="environment-client", pin="test-pin", totp_code="012345",
+    )
+
+
 @pytest.mark.parametrize("explicit_code", [None, "012345"])
 def test_totp_request_uses_fresh_secret_or_explicit_code(monkeypatch, explicit_code):
     seen = []

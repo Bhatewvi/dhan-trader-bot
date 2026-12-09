@@ -798,6 +798,9 @@ For unattended recovery, configure `DHAN_PIN` and the authenticator's Base32
 and takes precedence over a stale `DHAN_TOTP_CODE`; leave the latter empty.
 An explicitly entered current code overrides both. Valid Dhan credentials and
 TOTP setup remain required; authentication cannot be bypassed.
+`python auth.py --totp` loads the project `.env` without overriding existing
+environment variables and uses the configured secret when present. Without a
+secret or configured code, it prompts for a current code.
 
 `LIVE_FEED_VALIDATED` and `LIVE_ORDER_GUARD_VALIDATED` must represent real operator
 verification, not placeholders. Live LTT decoding, volume semantics, Dhan Scrip Master
