@@ -126,9 +126,10 @@ All three projects support these optional controls; none is enabled by this audi
 
 | Control | Default | Scope |
 | --- | --- | --- |
-| `PAPER_LIVE_LOSS_COOLDOWN_SECONDS` | `0` | Pause any new entry in this index after a gross loss, including different strikes; persisted history survives resume. |
+| `PAPER_LIVE_LOSS_COOLDOWN_SECONDS` | `0` | Disabled at zero; otherwise pause new entries after any gross loss, log `LOSS_COOLDOWN_ACTIVE` with remaining seconds, and preserve protective exits. Persisted history survives resume. |
+| `PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST` | `11:00` | For NIFTY/SENSEX only, blocks new positions and scale-ins after the cutoff through 11:30 IST in the morning window, including monthly expiries; protective exits and the afternoon window remain active. BANKNIFTY and FINNIFTY are excluded. |
 | `PAPER_LIVE_MAX_SPREAD_POINTS` | `0` | Absolute entry spread cap; both enabled point and bps caps must pass. Never blocks protective sells. |
-| `PAPER_LIVE_EXIT_PRIORITY` | `false` | Skip chart REST requests while holding; prioritize existing protective quotes without bypassing global pacing or quote validation. |
+| `PAPER_LIVE_EXIT_PRIORITY` | `false` | Skip chart REST requests and scale-ins while holding; prioritize protective exits without bypassing global pacing or quote validation. Evaluation order does not guarantee zero slippage; tick slippage is `NOT_OBSERVED` unless logged. |
 | `PAPER_LIVE_ITM_STEPS` | `0` | Existing ATM baseline; positive steps select lower CE/higher PE available strikes. At chain boundaries steps clamp, but the result must be ITM. |
 | `PAPER_LIVE_EXPIRY_ITM_STEPS` | `0` | Optional expiry-day ITM steps; `0` keeps the normal `PAPER_LIVE_ITM_STEPS`. |
 | `PAPER_LIVE_SKIP_EXPIRY_DAY` | `false` | When enabled, blocks new entries for the active expiry day; protective exits continue. |
