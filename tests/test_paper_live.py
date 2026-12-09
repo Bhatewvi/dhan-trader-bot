@@ -803,6 +803,24 @@ LONG_SIGNAL = {"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}
 NO_SIGNAL = {"close": 100, "ema_9": 100, "vwap": 105, "rsi": 50}
 
 
+def test_optional_trend_and_structure_gates(monkeypatch):
+    opposing_trend = {"close": 110, "ema_9": 115, "vwap": 105, "rsi": 70}
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_TREND_ALIGNMENT", True)
+    assert paper_live.signal_side(opposing_trend) is None
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_REQUIRE_TREND_ALIGNMENT", False)
+    assert paper_live.signal_side(opposing_trend) == "ce"
+
+    assert paper_live.previous_bar_breakout_confirmed(
+        "ce", LONG_SIGNAL, {"High": 109, "Low": 100}
+    )
+    assert not paper_live.previous_bar_breakout_confirmed(
+        "ce", LONG_SIGNAL, {"High": 110, "Low": 100}
+    )
+    assert paper_live.previous_bar_breakout_confirmed(
+        "pe", {"close": 89, "ema_9": 90, "vwap": 90, "rsi": 30},
+        {"High": 100, "Low": 90},
+    )
+
 def test_skip_expiry_day_blocks_entries_before_chain(tmp_path, monkeypatch):
     target = NOW
     if paper_live._is_banknifty_symbol(paper_live.INDEX_SYMBOL):
@@ -1121,6 +1139,10 @@ def test_transition_gate_blocks_continued_state_and_allows_fresh_signal(tmp_path
     bot.client.expiry_list.assert_not_called()
     bot.maybe_enter(LONG_SIGNAL, NOW, previous_indicators=NO_SIGNAL)
     assert bot.position is not None
+    assert bot.position["entry_setup"] == "RSI+EMA9_VWAP"
+    assert bot.position["mfe_points"] == bot.position["mae_points"] == "NOT_OBSERVED"
+    assert bot.position["tick_level_fill_slippage"] == "NOT_OBSERVED"
+    assert bot.position["broker_fees"] == "UNVERIFIED"
     bot.client.place_order.assert_not_called()
 
 
@@ -1198,9 +1220,10 @@ def test_candles_supplies_previous_indicators_and_atr(tmp_path, monkeypatch):
     bot = PaperLive(client, pd.DataFrame(), "2", tmp_path / "report.json")
     bot.maybe_enter = Mock()
     bot.candles(NOW)
-    (_, _, previous, atr), _ = bot.maybe_enter.call_args
+    (_, _, previous, atr, previous_candle), _ = bot.maybe_enter.call_args
     assert previous is not None
     assert atr == pytest.approx(4.0)
+    assert previous_candle is None
 
 
 def test_entry_window_is_start_inclusive_and_end_exclusive(tmp_path, monkeypatch):

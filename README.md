@@ -45,6 +45,10 @@ The [configuration template](.env.example) documents these optional controls:
   `PAPER_LIVE_STOP_COOLDOWN_SECONDS`.
 - `PAPER_LIVE_MAX_SPREAD_POINTS=0`: entry-only absolute spread cap. Both enabled
   point/bps caps must pass; protective sells are never spread-gated.
+- `PAPER_LIVE_REQUIRE_TREND_ALIGNMENT=true`: preserves existing close/EMA9/VWAP
+  alignment; toggle only for a PAPER A/B test.
+- `PAPER_LIVE_PREVIOUS_BAR_BREAKOUT=false`: optional completed-bar filter; CE close
+  must exceed the prior completed bar high, PE close must be below its low.
 - `PAPER_LIVE_EXIT_PRIORITY=false`: opt in to skip chart REST requests while
   holding and to suppress scale-ins; protective quotes retain freshness/depth
   checks and global pacing. This changes evaluation order, not execution quality:
