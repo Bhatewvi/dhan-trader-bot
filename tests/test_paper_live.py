@@ -48,6 +48,22 @@ def test_option_expiry_context(expiry, reference_date, expected):
     assert option_expiry_context(expiry, reference_date) == expected
 
 
+@pytest.mark.parametrize(("index_symbol", "hour", "minute", "expected"), [
+    ("NIFTY", 11, 0, False),
+    ("NIFTY", 11, 1, True),
+    ("SENSEX", 11, 23, True),
+    ("NIFTY", 11, 30, True),
+    ("NIFTY", 13, 30, False),
+    ("BANKNIFTY", 11, 23, False),
+    ("FINNIFTY", 11, 23, False),
+])
+def test_weekly_entry_cutoff_scope_and_boundaries(
+    index_symbol, hour, minute, expected
+):
+    now = NOW.replace(hour=hour, minute=minute)
+    assert paper_live.weekly_option_entry_cutoff_active(index_symbol, now) is expected
+
+
 def test_transient_circuit_breaker_opens_half_opens_and_recovers(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(paper_live.time, "monotonic", lambda: clock[0])
@@ -246,6 +262,7 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", False)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST", clock_time(11, 0))
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ITM_STEPS", 0)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", None)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", None)
@@ -260,6 +277,16 @@ def default_paper_controls(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_TRAILING_STEP_POINTS", 5.0)
     monkeypatch.setattr(paper_live, "NUM_LOTS", 2)
     monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "BANKNIFTY")
+
+
+def set_paper_time(monkeypatch, instant):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(paper_live, "datetime", FixedDatetime)
+    monkeypatch.setattr(sys.modules[__name__], "datetime", FixedDatetime)
 
 
 def historical(count=18):
@@ -336,7 +363,9 @@ def test_point_spread_cap_is_inclusive_and_never_blocks_exits(monkeypatch):
     executable_quote(payload, "123", 60, NOW, "sell")
 
 
-def test_index_loss_cooldown_blocks_before_api_and_survives_resume(tmp_path, monkeypatch):
+def test_index_loss_cooldown_blocks_before_api_and_survives_resume(
+    tmp_path, monkeypatch, caplog
+):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 600)
     bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
     bot.report["closed_trades"] = [{
@@ -346,7 +375,10 @@ def test_index_loss_cooldown_blocks_before_api_and_survives_resume(tmp_path, mon
     bot.persist()
     resumed = PaperLive(bot.client, bot.master, "2", bot.report_path, json.loads(bot.report_path.read_text()))
     assert resumed.loss_cooling_down(NOW)
-    resumed.maybe_enter(LONG_SIGNAL, NOW)
+    with caplog.at_level("INFO", logger="scalping_bot"):
+        resumed.maybe_enter(LONG_SIGNAL, NOW)
+    assert "reason=LOSS_COOLDOWN_ACTIVE" in caplog.text
+    assert "remaining_seconds=1" in caplog.text
     bot.client.expiry_list.assert_not_called()
     bot.client.option_chain.assert_not_called()
     assert not resumed.loss_cooling_down(NOW + timedelta(seconds=1))
@@ -355,13 +387,146 @@ def test_index_loss_cooldown_blocks_before_api_and_survives_resume(tmp_path, mon
         resumed.loss_cooling_down(NOW)
 
 
+def test_zero_loss_cooldown_preserves_entry_after_a_loss(tmp_path):
+    bot = make_entry_bot(tmp_path)
+    bot.report["closed_trades"] = [{
+        "security_id": "other-strike", "gross_pnl": -5, "exit_reason": "MAX_HOLD",
+        "exit_time": (NOW - timedelta(seconds=1)).isoformat(),
+    }]
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is not None
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_loss_cooldown_expiry_allows_entry_at_boundary(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 600)
+    bot = make_entry_bot(tmp_path)
+    bot.report["closed_trades"] = [{
+        "security_id": "other-strike", "gross_pnl": -5, "exit_reason": "MAX_HOLD",
+        "exit_time": (NOW - timedelta(seconds=599)).isoformat(),
+    }]
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    assert bot.position is None
+    bot.client.expiry_list.assert_not_called()
+
+    target = NOW + timedelta(seconds=1)
+    set_paper_time(monkeypatch, target)
+    bot.maybe_enter(LONG_SIGNAL, target)
+    assert bot.position is not None
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(("hour", "minute", "allowed"), [
+    (9, 31, True),
+    (11, 0, True),
+    (11, 1, False),
+    (11, 23, False),
+    (11, 30, False),
+])
+def test_weekly_cutoff_blocks_new_positions_after_1100(
+    tmp_path, monkeypatch, caplog, hour, minute, allowed
+):
+    target = NOW.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    set_paper_time(monkeypatch, target)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "NIFTY")
+    bot = make_entry_bot(tmp_path)
+
+    with caplog.at_level("INFO", logger="scalping_bot"):
+        bot.maybe_enter(LONG_SIGNAL, target)
+
+    if allowed:
+        assert bot.position is not None
+        assert bot.client.expiry_list.called
+    else:
+        assert bot.position is None
+        assert "reason=WEEKLY_ENTRY_CUTOFF_1100_IST" in caplog.text
+        bot.client.expiry_list.assert_not_called()
+        bot.client.option_chain.assert_not_called()
+        bot.client.quote_data.assert_not_called()
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_weekly_cutoff_rechecked_after_quote_before_open(tmp_path, monkeypatch, caplog):
+    before = NOW.replace(hour=10, minute=59, second=59, microsecond=0)
+    after = NOW.replace(hour=11, minute=0, second=1, microsecond=0)
+    set_paper_time(monkeypatch, before)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "NIFTY")
+    bot = make_entry_bot(tmp_path)
+    original_quote = bot.quote
+
+    def quote_then_advance(*args, **kwargs):
+        result = original_quote(*args, **kwargs)
+        set_paper_time(monkeypatch, after)
+        return result
+
+    bot.quote = quote_then_advance
+    with caplog.at_level("INFO", logger="scalping_bot"):
+        bot.maybe_enter(LONG_SIGNAL, before)
+
+    assert bot.position is None
+    assert "reason=WEEKLY_ENTRY_CUTOFF_1100_IST" in caplog.text
+    assert bot.client.quote_data.call_count == 1
+    assert bot.report["live_orders_enabled"] is False
+    bot.client.place_order.assert_not_called()
+
+
+def test_weekly_cutoff_blocks_scale_ins_but_keeps_protective_exits(
+    step_trail_bot, monkeypatch, caplog
+):
+    bot = step_trail_bot
+    target = NOW.replace(hour=11, minute=23)
+    set_paper_time(monkeypatch, target)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "NIFTY")
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PYRAMID_ENABLED", True)
+    bot.client.quote_data.reset_mock()
+    with caplog.at_level("INFO", logger="scalping_bot"):
+        bot.maybe_pyramid()
+    bot.client.quote_data.assert_not_called()
+    assert "reason=WEEKLY_ENTRY_CUTOFF_1100_IST" in caplog.text
+
+    set_exit_bid(bot, -paper_live.STOP_LOSS_POINTS - 1, target)
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "STOP_LOSS"
+    assert bot.report["live_orders_enabled"] is False
+
+
 def test_exit_priority_avoids_chart_calls_but_preserves_stops(step_trail_bot, monkeypatch):
     bot = step_trail_bot
     monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_PRIORITY", True)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PYRAMID_ENABLED", True)
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_POINTS", 0.01)
     bot.client.intraday_minute_data.reset_mock()
+    bot.client.quote_data.reset_mock()
+    bot.maybe_pyramid()
+    bot.client.quote_data.assert_not_called()
     bot.candles(NOW)
     bot.client.intraday_minute_data.assert_not_called()
+    bot.position["state"] = "EXIT_PENDING"
+    bot.client.expiry_list.reset_mock()
+    bot.client.option_chain.reset_mock()
+    bot.maybe_enter(LONG_SIGNAL, NOW)
+    bot.maybe_pyramid()
+    bot.client.expiry_list.assert_not_called()
+    bot.client.option_chain.assert_not_called()
+    bot.client.quote_data.assert_not_called()
+    set_exit_bid(bot, -paper_live.STOP_LOSS_POINTS - 1)
+    bot.maybe_exit()
+    assert bot.position is None
+    assert bot.report["closed_trades"][-1]["exit_reason"] == "STOP_LOSS"
+    bot.client.quote_data.assert_called_once()
+
+
+def test_loss_cooldown_does_not_block_protective_exit(step_trail_bot, monkeypatch):
+    bot = step_trail_bot
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_LOSS_COOLDOWN_SECONDS", 600)
+    bot.report["closed_trades"] = [{
+        "security_id": "other-strike", "gross_pnl": -5, "exit_reason": "MAX_HOLD",
+        "exit_time": (NOW - timedelta(seconds=1)).isoformat(),
+    }]
     set_exit_bid(bot, -paper_live.STOP_LOSS_POINTS - 1)
     bot.maybe_exit()
     assert bot.position is None
