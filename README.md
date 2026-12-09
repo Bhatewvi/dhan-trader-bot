@@ -40,11 +40,19 @@ The [configuration template](.env.example) documents these optional controls:
 
 - `PAPER_LIVE_LOSS_COOLDOWN_SECONDS=0`: any gross loss can pause all new entries
   in this index, including other strikes; persisted trade history survives resume.
-  Separate from the existing same-contract `PAPER_LIVE_STOP_COOLDOWN_SECONDS`.
+  When active, entry skips log `LOSS_COOLDOWN_ACTIVE` and remaining seconds;
+  protective exits continue. Separate from the existing same-contract
+  `PAPER_LIVE_STOP_COOLDOWN_SECONDS`.
 - `PAPER_LIVE_MAX_SPREAD_POINTS=0`: entry-only absolute spread cap. Both enabled
   point/bps caps must pass; protective sells are never spread-gated.
 - `PAPER_LIVE_EXIT_PRIORITY=false`: opt in to skip chart REST requests while
-  holding; protective quotes retain freshness/depth checks and global pacing.
+  holding and to suppress scale-ins; protective quotes retain freshness/depth
+  checks and global pacing. This changes evaluation order, not execution quality:
+  zero slippage is not guaranteed, and tick slippage is `NOT_OBSERVED` unless logged.
+- `PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST=11:00`: after this time through 11:30 IST,
+  block new positions and pyramid scale-ins during the morning window for SENSEX
+  options (including monthly expiry); existing positions keep their protective
+  exits, and the afternoon entry window is unaffected.
 - `PAPER_LIVE_ITM_STEPS=0`: ATM baseline; positive steps move CE lower / PE higher
   on available same-side strikes. Boundaries clamp, but the result must be ITM.
 - `PAPER_LIVE_EXPIRY_ITM_STEPS=0`: optional expiry-day ITM steps; `0` keeps the

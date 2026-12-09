@@ -263,6 +263,15 @@ PAPER_LIVE_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_BPS")
 PAPER_LIVE_MAX_SPREAD_POINTS = _paper_nonnegative("PAPER_LIVE_MAX_SPREAD_POINTS")
 PAPER_LIVE_LOSS_COOLDOWN_SECONDS = _paper_nonnegative("PAPER_LIVE_LOSS_COOLDOWN_SECONDS", integer=True)
 PAPER_LIVE_EXIT_PRIORITY = _env_bool("PAPER_LIVE_EXIT_PRIORITY", False)
+PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST = (
+    _paper_entry_time("PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST") or time(hour=11)
+)
+if not (
+    time(hour=9, minute=25)
+    <= PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST
+    < time(hour=11, minute=30)
+):
+    raise ValueError("PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST must be between 09:25 and 11:29 IST")
 PAPER_LIVE_ITM_STEPS = _paper_nonnegative("PAPER_LIVE_ITM_STEPS", integer=True)
 PAPER_LIVE_EXPIRY_ITM_STEPS = _paper_nonnegative(
     "PAPER_LIVE_EXPIRY_ITM_STEPS", integer=True

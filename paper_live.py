@@ -48,6 +48,7 @@ from config import (
     PAPER_LIVE_MAX_SPREAD_POINTS,
     PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
     PAPER_LIVE_EXIT_PRIORITY,
+    PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST,
     PAPER_LIVE_EXPIRY_ITM_STEPS,
     PAPER_LIVE_ITM_STEPS,
     PAPER_LIVE_SKIP_EXPIRY_DAY,
@@ -95,6 +96,14 @@ IST = ZoneInfo("Asia/Kolkata")
 START = clock_time(9, 15)
 MAX_QUOTE_AGE_SECONDS = 30
 QUOTE_REJECTION_LOG_INTERVAL_SECONDS = 60
+WEEKLY_OPTION_ENTRY_CUTOFF_INDEX_SYMBOLS = frozenset({"NIFTY", "SENSEX"})
+
+
+def weekly_option_entry_cutoff_active(index_symbol, now):
+    if str(index_symbol).strip().upper() not in WEEKLY_OPTION_ENTRY_CUTOFF_INDEX_SYMBOLS:
+        return False
+    local_time = now.astimezone(IST).time()
+    return PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST < local_time <= clock_time(11, 30)
 
 
 def _report_directory(root, index_symbol):
@@ -1003,9 +1012,9 @@ class PaperLive:
             notices.add(key)
             print(message, flush=True)
 
-    def loss_cooling_down(self, now):
+    def loss_cooldown_status(self, now):
         if not PAPER_LIVE_LOSS_COOLDOWN_SECONDS:
-            return False
+            return None
         for trade in reversed(self.report["closed_trades"]):
             pnl = trade["gross_pnl"]
             if not isinstance(pnl, (int, float)) or not math.isfinite(pnl):
@@ -1014,8 +1023,44 @@ class PaperLive:
                 exited = datetime.fromisoformat(trade["exit_time"])
                 if exited.tzinfo is None or exited > now:
                     raise ValueError("Invalid loss exit time in paper trade history")
-                return (now - exited).total_seconds() < PAPER_LIVE_LOSS_COOLDOWN_SECONDS
-        return False
+                remaining = PAPER_LIVE_LOSS_COOLDOWN_SECONDS - (now - exited).total_seconds()
+                return exited, max(0.0, remaining)
+        return None
+
+    def loss_cooling_down(self, now):
+        status = self.loss_cooldown_status(now)
+        return status is not None and status[1] > 0
+
+    def entry_skip_notice(self, key, message):
+        notices = self.__dict__.setdefault("_entry_skip_notices", set())
+        if key not in notices:
+            notices.add(key)
+            logger.info(message)
+
+    def loss_cooldown_blocks_entry(self, now):
+        status = self.loss_cooldown_status(now)
+        if status is None or status[1] <= 0:
+            return False
+        exited, remaining = status
+        self.entry_skip_notice(
+            ("loss_cooldown", exited.isoformat()),
+            "PAPER_ENTRY_SKIPPED reason=LOSS_COOLDOWN_ACTIVE "
+            f"remaining_seconds={math.ceil(remaining)} protective_exits=active",
+        )
+        return True
+
+    def weekly_entry_cutoff_blocks_entry(self, now):
+        if not weekly_option_entry_cutoff_active(INDEX_SYMBOL, now):
+            return False
+        index_symbol = str(self.report.get("index_symbol", INDEX_SYMBOL))
+        self.entry_skip_notice(
+            ("weekly_entry_cutoff", index_symbol, now.date()),
+            "PAPER_ENTRY_SKIPPED reason=WEEKLY_ENTRY_CUTOFF_1100_IST "
+            f"index_symbol={index_symbol} "
+            f"cutoff_ist={PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST.isoformat(timespec='minutes')} "
+            f"local_time_ist={now.astimezone(IST).time().isoformat(timespec='seconds')}",
+        )
+        return True
 
     def contract_cooling_down(self, security_id, now):
         if not PAPER_LIVE_STOP_COOLDOWN_SECONDS:
@@ -1034,11 +1079,15 @@ class PaperLive:
         entry_check_now = datetime.now(IST)
         if self.entry_deadline is not None and entry_check_now >= self.entry_deadline:
             return
+        if self.weekly_entry_cutoff_blocks_entry(entry_check_now):
+            return
         # Gate before any expiry/option-chain/quote request so blocked periods spend no API budget.
         if not self.entry_window_open(entry_check_now):
             self.entry_pause_notice(entry_check_now)
             return
-        if (self.loss_limit_reached() or self.loss_cooling_down(entry_check_now)
+        if self.loss_cooldown_blocks_entry(entry_check_now):
+            return
+        if (self.loss_limit_reached()
                 or self.daily_trade_limit_reached(entry_check_now)):
             return
         side = signal_side(indicators)
@@ -1153,6 +1202,8 @@ class PaperLive:
                 or not self.entry_window_open(entry_now)):
             print("Entry skipped: entry window closed while fetching data", flush=True)
             return
+        if self.weekly_entry_cutoff_blocks_entry(entry_now):
+            return
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
             **expiry_context, "expiry_cycle": "weekly_and_monthly",
@@ -1180,6 +1231,9 @@ class PaperLive:
                 "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
                 "loss_cooldown_seconds": PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
                 "exit_priority": PAPER_LIVE_EXIT_PRIORITY,
+                "weekly_entry_cutoff_ist": PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST.isoformat(
+                    timespec="minutes"
+                ),
                 "expiry_day": expiry_day,
                 "expiry_itm_steps": PAPER_LIVE_EXPIRY_ITM_STEPS,
                 "skip_expiry_day": PAPER_LIVE_SKIP_EXPIRY_DAY,
@@ -1271,12 +1325,14 @@ class PaperLive:
             self.log_step_trail(position, event, bid, now)
 
     def maybe_pyramid(self):
-        if not PAPER_LIVE_PYRAMID_ENABLED or not self.position:
+        if PAPER_LIVE_EXIT_PRIORITY or not PAPER_LIVE_PYRAMID_ENABLED or not self.position:
             return
         position = self.position
         if position.get("state") == "EXIT_PENDING" or position.get("_pyramid_lock"):
             return
         now = datetime.now(IST)
+        if self.weekly_entry_cutoff_blocks_entry(now):
+            return
         if now.time() >= PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST:
             return
         if time(11, 30) <= now.time() < time(13, 30):
