@@ -2526,6 +2526,57 @@ def test_startup_recovers_rejected_token_or_exits_safely(
     prompts.assert_not_called()
 
 
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_startup_retries_partial_master_stream(tmp_path, monkeypatch, capsys, exhausted):
+    clock = [NOW]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "token"
+    error = requests.exceptions.ChunkedEncodingError("partial response")
+    master = Mock(side_effect=error if exhausted else [error, None])
+    bot = Mock(position=None, report={})
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "token_rejected", lambda _: False)
+    monkeypatch.setattr(paper_live, "verify_profile", lambda *_: {"dhanClientId": "client"})
+    monkeypatch.setattr(paper_live, "load_master", master)
+    monkeypatch.setattr(paper_live, "select_index", lambda *_: "25")
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "dhanhq", lambda _: Mock())
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", Mock(return_value=bot))
+    monkeypatch.setattr(paper_live.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + timedelta(seconds=seconds)))
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "2"])
+
+    if exhausted:
+        with pytest.raises(SystemExit, match="instrument_master.*4 attempts"):
+            paper_live.main()
+        assert master.call_count == 4
+    else:
+        paper_live.main()
+        assert master.call_count == 2
+    output = capsys.readouterr().out
+    assert f"index={paper_live.INDEX_SYMBOL} endpoint=instrument_master" in output
+    assert "reason=ChunkedEncodingError" in output
+    bot.client.place_order.assert_not_called()
+
+
+def test_sdk_transport_failure_remains_transient():
+    with pytest.raises(paper_live.DhanTransientDataError):
+        paper_live.response_data({
+            "status": "failure", "remarks": "Dhan transport unavailable after 3 attempts",
+        })
+
+
 def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypatch):
     clock = [NOW.replace(hour=9, minute=14, second=55)]
     calls = []
