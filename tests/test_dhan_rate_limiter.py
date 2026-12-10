@@ -50,6 +50,51 @@ def concurrent_worker(directory, url, clock, active, ready, start, results):
         results.put(limiter.paced_call(url, send))
 
 
+def chain_scrip_worker(directory, scrip, clock, ready, start, results):
+    os.environ["DHAN_SHARED_LOCK_DIR"] = directory
+    limiter.time = SharedClock(clock)
+    ready.put(True)
+    if not start.wait(20):
+        raise RuntimeError("Test callers did not start")
+    for _ in range(2):
+        with limiter.request_slot("/optionchain", f"chain:IDX_I:{scrip}") as pacer:
+            pacer.wait()
+            results.put((scrip, pacer.state[pacer.bucket]["monotonic"]))
+
+
+def test_chain_scrip_pacing_across_processes(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    clock, ready, results, start = ctx.Value("d", 100.0), ctx.Queue(), ctx.Queue(), ctx.Event()
+    processes = [
+        ctx.Process(target=chain_scrip_worker, args=(
+            str(tmp_path), scrip, clock, ready, start, results,
+        )) for scrip in (51, 52, 53)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        for _ in processes:
+            assert ready.get(timeout=30)
+        start.set()
+        calls = [results.get(timeout=30) for _ in range(6)]
+        for process in processes:
+            process.join(15)
+            assert process.exitcode == 0
+        times = sorted(at for _, at in calls)
+        assert all(b - a >= 0.81 - 1e-9 for a, b in zip(times, times[1:]))
+        for scrip in (51, 52, 53):
+            per_scrip = sorted(at for item, at in calls if item == scrip)
+            assert per_scrip[1] - per_scrip[0] >= 3.15 - 1e-9
+    finally:
+        for process in processes:
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join(5)
+        ready.close()
+        results.close()
+
+
 @pytest.mark.parametrize(("path", "interval"), [
     ("/marketfeed/quote", 1.15), ("/optionchain/expirylist", 3.15),
 ])
@@ -123,7 +168,7 @@ def test_spacing_includes_response_time_and_failed_calls(clock, path, interval):
     assert starts[1] - starts[0] >= 0.7 + interval - 1e-9
 
 
-def test_chain_pacing_is_per_underlying_and_expiry(monkeypatch, tmp_path, clock):
+def test_chain_pacing_shares_scrip_across_expiries(monkeypatch, tmp_path, clock):
     monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path))
     session = Mock()
     session.request.return_value = response()
@@ -131,18 +176,40 @@ def test_chain_pacing_is_per_underlying_and_expiry(monkeypatch, tmp_path, clock)
     paced = limiter.PacedSession()
     url = "https://api.dhan.co/v2/optionchain"
     first = {"UnderlyingScrip": 51, "UnderlyingSeg": "IDX_I", "Expiry": "2026-12-03"}
-    other_expiry = {**first, "Expiry": "2026-12-10"}
+    other_expiry = {
+        **first, "UnderlyingScrip": "00051", "UnderlyingSeg": "idx_i", "Expiry": "2026-12-10",
+    }
 
     paced.post(url, data=json.dumps(first))
     paced.post(url, data=json.dumps(other_expiry))
-    assert not clock.sleeps
-    paced.post(url, data=json.dumps(first))
-
-    assert clock.sleeps == [limiter.INTERVALS["chain"]]
+    assert clock.sleeps == pytest.approx([limiter.INTERVALS["chain"]])
     state = json.loads((tmp_path / "dhan_rate_state.json").read_text())
-    assert set(state) == {
-        "chain:IDX_I:51:2026-12-03", "chain:IDX_I:51:2026-12-10",
-    }
+    assert set(state) == {"chain:IDX_I:51"}
+
+
+def test_chain_unique_scrips_are_globally_spaced(monkeypatch, tmp_path, clock):
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path))
+    session = Mock()
+    starts = []
+    session.request.side_effect = lambda *a, **k: (starts.append(clock.now), response())[1]
+    monkeypatch.setattr(limiter.requests, "Session", Mock(return_value=session))
+    paced = limiter.PacedSession()
+    for scrip in range(11):
+        paced.post("https://api.dhan.co/v2/optionchain", json={
+            "UnderlyingScrip": scrip, "UnderlyingSeg": "IDX_I", "Expiry": "2026-12-03",
+        })
+    assert starts[10] - starts[0] >= 8.0
+    assert all(b - a >= 0.81 - 1e-9 for a, b in zip(starts, starts[1:]))
+
+
+def test_chain_pacing_honors_legacy_expiry_keys(monkeypatch, tmp_path, clock):
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path))
+    (tmp_path / "dhan_rate_state.json").write_text(json.dumps({
+        "chain:IDX_I:51:2026-12-03": {"monotonic": 100.0, "epoch": 1_700_000_100},
+    }))
+    with limiter.request_slot("/optionchain", "chain:IDX_I:51") as pacer:
+        pacer.wait()
+    assert clock.now == pytest.approx(103.15)
 
 
 def test_pacing_wait_releases_shared_locks(clock):
