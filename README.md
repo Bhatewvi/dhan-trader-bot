@@ -36,6 +36,10 @@ pacing and may wait for other processes.
 
 ## Opt-in PAPER forensic controls
 
+PAPER LIVE DATA startup retries transient profile and instrument-master failures
+up to four times with bounded backoff. An interrupted or exhausted startup exits
+nonzero and logs the index, endpoint, attempt and error type without credentials.
+
 The [configuration template](.env.example) documents these optional controls:
 
 - `PAPER_LIVE_LOSS_COOLDOWN_SECONDS=0`: any gross loss can pause all new entries
