@@ -2,6 +2,7 @@ import json
 import multiprocessing
 import os
 import time
+from http.client import IncompleteRead
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -179,6 +180,7 @@ def response(status=200):
     ConnectionResetError(10054, "simulated reset"),
     requests.ConnectionError("simulated reset"), ProtocolError("simulated reset"),
     requests.exceptions.ChunkedEncodingError("simulated partial response"),
+    IncompleteRead(b"partial"),
 ])
 def test_reset_replaces_sessions_and_recovers_with_two_retries(monkeypatch, clock, error):
     import auth

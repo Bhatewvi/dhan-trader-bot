@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, time as clock_time, timedelta
 from decimal import Decimal
+from http.client import IncompleteRead
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -402,6 +403,10 @@ class PaperMarketDataHTTP(PacedDhanHTTP):
 
 def response_data(response):
     if not isinstance(response, dict) or response.get("status") != "success":
+        if isinstance(response, dict) and response.get("remarks") == (
+            "Dhan transport unavailable after 3 attempts"
+        ):
+            raise DhanTransientDataError("Dhan transport unavailable after 3 attempts")
         status = response.get("http_status") if isinstance(response, dict) else None
         code = None
         token_message = ""
@@ -1786,7 +1791,7 @@ def main():
             while not stopping and datetime.now(IST) < start:
                 time.sleep(min(5, max(0, (start - datetime.now(IST)).total_seconds())))
         if stopping:
-            return
+            raise SystemExit(f"{INDEX_SYMBOL} startup interrupted before market open")
         deadline = min(end, datetime.now(IST) + timedelta(minutes=args.duration_minutes)) if args.duration_minutes else end
         try:
             context = get_dhan_context()
@@ -1797,8 +1802,13 @@ def main():
                 raise SystemExit(AUTO_LOGIN_PAUSE_MESSAGE) from None
             context = DhanContext(credentials.client_id, credentials.access_token)
         retry_delay = 5
-        while not stopping and datetime.now(IST) < deadline:
+        startup_attempt = 0
+        startup_max_attempts = 4
+        startup_endpoint = "profile"
+        while not stopping and datetime.now(IST) < deadline and startup_attempt < startup_max_attempts:
+            startup_attempt += 1
             try:
+                startup_endpoint = "profile"
                 if token_rejected(context.get_access_token()):
                     credentials = recover_access_token(
                         context.get_client_id(), rejected_token=context.get_access_token(),
@@ -1816,13 +1826,30 @@ def main():
                     profile = verify_profile(context.get_client_id(), context.get_access_token())
                 if str(profile.get("dhanClientId", "")) != context.get_client_id():
                     raise RuntimeError("Dhan profile does not match the configured client")
+                startup_endpoint = "instrument_master"
                 master = load_master()
                 break
             except AutoLoginCooldownError:
-                print(AUTO_LOGIN_PAUSE_MESSAGE, flush=True)
-                time.sleep(min(65, max(0, (deadline - datetime.now(IST)).total_seconds())))
-            except (TransientAuthError, requests.RequestException) as error:
-                print(f"Startup data temporarily unavailable ({type(error).__name__}); retrying in {retry_delay}s", flush=True)
+                raise SystemExit(f"{INDEX_SYMBOL} startup authentication cooldown: {AUTO_LOGIN_PAUSE_MESSAGE}") from None
+            except (TransientAuthError, requests.RequestException, IncompleteRead) as error:
+                if isinstance(error, requests.HTTPError) and error.response is not None:
+                    status = error.response.status_code
+                    if status not in (408, 429) and not 500 <= status <= 599:
+                        raise SystemExit(
+                            f"{INDEX_SYMBOL} startup endpoint={startup_endpoint} "
+                            f"attempt={startup_attempt}/{startup_max_attempts} HTTP {status}"
+                        ) from None
+                print(
+                    f"STARTUP_RETRY index={INDEX_SYMBOL} endpoint={startup_endpoint} "
+                    f"path={'/v2/profile' if startup_endpoint == 'profile' else MASTER_URL} "
+                    f"attempt={startup_attempt}/{startup_max_attempts} reason={type(error).__name__}",
+                    flush=True,
+                )
+                if startup_attempt == startup_max_attempts:
+                    raise SystemExit(
+                        f"{INDEX_SYMBOL} startup endpoint={startup_endpoint} "
+                        f"failed after {startup_attempt} attempts ({type(error).__name__})"
+                    ) from None
                 time.sleep(min(retry_delay, max(0, (deadline - datetime.now(IST)).total_seconds())))
                 retry_delay = min(retry_delay * 2, 60)
             except AuthError as error:
@@ -1832,8 +1859,10 @@ def main():
                     "BANKNIFTY project, then restart the paper runner."
                 ) from None
         else:
-            print("Paper session stopped before data became available", flush=True)
-            return
+            raise SystemExit(
+                f"{INDEX_SYMBOL} startup endpoint={startup_endpoint} stopped before data became available "
+                f"after {startup_attempt} attempts"
+            )
         index_security_id = select_index(master)
         future = select_future(master, now.date())
         if resume_report is not None and resume_report.get("futures_security_id") != future:

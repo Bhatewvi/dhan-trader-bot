@@ -116,6 +116,10 @@ before collection, so report/full-suite validation does not load real credential
 
 ### Loss diagnosis and opt-in PAPER experiments
 
+PAPER LIVE DATA startup retries transient profile and instrument-master failures
+up to four times with bounded backoff. An interrupted or exhausted startup exits
+nonzero and logs the index, endpoint, attempt and error type without credentials.
+
 Reports include **Loss Root-Cause & Optimization Diagnosis**: fee-consumed gross
 winners, fee/payoff breakeven, stop overshoot, same-index/same-strike re-entries,
 session losses and descriptive spread/LTT-age associations. Overshoot is already

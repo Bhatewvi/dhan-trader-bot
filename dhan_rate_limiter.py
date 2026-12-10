@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -200,6 +201,7 @@ class PacedSession:
             except (
                 requests.ConnectionError, requests.Timeout,
                 requests.exceptions.ChunkedEncodingError, ConnectionResetError, ProtocolError,
+                IncompleteRead,
             ):
                 self.close()
                 self.session = self._new_session()
