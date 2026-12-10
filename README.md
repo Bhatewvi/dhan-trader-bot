@@ -410,7 +410,7 @@ instrument master before a paper position is created.
 The [v2 rate limits](https://docs.dhanhq.co/api/v2/rate-limits) are respected:
 Data APIs at most 5 requests/second and 100,000/day, Market Quote at most 1
 request/second, Option Chain at most 1 request per 3 seconds per
-underlying/expiry and 10 unique scrips per 8 seconds, and Order APIs at most
+underlying and 10 unique scrips per 8 seconds, and Order APIs at most
 10 requests/second. `RL001` is retried with backoff. These local throttles do
 not coordinate other clients using the same account.
 
@@ -590,11 +590,12 @@ An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers each
 complete HTTP request/response, but is released while waiting for a pacing slot.
 Callers reacquire the gate and recheck the slot before sending; retry backoff
 also occurs outside the lock, and each retry reacquires the gate. Atomic shared
-timestamps enforce at least 1.15s for all `marketfeed/*`, 3.15s for
-`optionchain*` (including expiry lists), 0.25s for `charts/*`, and 0.15s for
-`orders*`. Option-chain requests are paced separately by underlying, segment,
-and expiry when those details are present; requests without them use a shared
-fallback bucket. Other REST calls use 0.15s.
+timestamps enforce at least 1.15s for all `marketfeed/*`, 0.25s for `charts/*`,
+and 0.15s for `orders*`. Option-chain requests, including expiry lists, are
+spaced at least 3.15s per segment and underlying regardless of expiry, and all
+option-chain calls are spaced at least 0.81s globally. Requests without a
+recognizable underlying use a conservative shared 3.15s fallback. Other REST
+calls use 0.15s. Every participating process must run the updated limiter.
 Intervals are conservatively measured from completion; slow responses cannot
 shorten spacing. Corrupt/unwritable state blocks requests instead of disabling
 the gate. Monotonic time is used, with epoch fallback after a clock reset.

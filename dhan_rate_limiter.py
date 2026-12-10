@@ -24,6 +24,7 @@ else:
     import fcntl
 
 INTERVALS = {"quote": 1.15, "chain": 3.15, "data": 0.25, "orders": 0.15, "other": 0.15}
+CHAIN_GLOBAL_INTERVAL = 0.81
 _THREAD_LOCK = threading.Lock()
 
 
@@ -57,13 +58,12 @@ def pacing_bucket(url, kwargs=None):
         return bucket
     underlying = payload.get("UnderlyingScrip")
     segment = payload.get("UnderlyingSeg")
-    expiry = payload.get("Expiry")
     if (
         isinstance(underlying, (int, str)) and not isinstance(underlying, bool)
-        and isinstance(segment, str) and segment
-        and isinstance(expiry, str) and expiry
+        and str(underlying).strip().isascii() and str(underlying).strip().isdigit()
+        and isinstance(segment, str) and segment.strip()
     ):
-        return f"chain:{segment}:{underlying}:{expiry}"
+        return f"chain:{segment.strip().upper()}:{int(str(underlying).strip())}"
     return bucket
 
 
@@ -98,15 +98,30 @@ class RequestPacer:
                 raise RuntimeError("Invalid Dhan shared rate state; requests blocked")
 
     def delay(self):
-        previous = self.state.get(self.bucket)
-        if previous is None:
-            return 0.0
-        elapsed = time.monotonic() - previous["monotonic"]
-        if elapsed < 0:
-            # Monotonic clocks restart on reboot; retain epoch as a safe fallback.
-            elapsed = time.time() - previous["epoch"]
-        interval = INTERVALS["chain"] if self.bucket.startswith("chain:") else INTERVALS[self.bucket]
-        return max(0.0, interval - max(0.0, elapsed))
+        is_chain = self.bucket == "chain" or self.bucket.startswith("chain:")
+        if is_chain:
+            relevant = self.state.items()
+        else:
+            previous = self.state.get(self.bucket)
+            relevant = ((self.bucket, previous),) if previous is not None else ()
+        delay = 0.0
+        for key, previous in relevant:
+            if is_chain:
+                if key != "chain" and not key.startswith("chain:"):
+                    continue
+                same_scrip = key == self.bucket or key.startswith(self.bucket + ":")
+                interval = INTERVALS["chain"] if (
+                    self.bucket == "chain" or key == "chain" or same_scrip
+                ) else CHAIN_GLOBAL_INTERVAL
+            elif key == self.bucket:
+                interval = INTERVALS[self.bucket]
+            else:
+                continue
+            elapsed = time.monotonic() - previous["monotonic"]
+            if elapsed < 0:
+                elapsed = time.time() - previous["epoch"]
+            delay = max(delay, interval - max(0.0, elapsed))
+        return max(0.0, delay)
 
     def wait(self):
         if self.delay() > 0:
