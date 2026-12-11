@@ -2,6 +2,106 @@
 
 A scalping bot configured by default for BANKNIFTY options using the [DhanHQ v2 API](https://docs.dhanhq.co/api/v2/). Built with Python's async/await architecture for event-driven trading.
 
+## Isolated 5-minute Bollinger PAPER research
+
+`bb_paper.py` is an independent runner, disabled by `PAPER_BB_ENABLED=false`.
+It does not replace or hook into the existing trader. Its read-only Dhan adapter
+rejects order endpoints. It resolves this workspace's real `IDX_I` index spot
+contract and validates current-day one-minute `INDEX` candles before aggregating
+complete five-minute bars from 09:15 IST. Missing, duplicate, stale or incomplete
+minutes fail closed; no ticks or closing fills are synthesized.
+
+- Bands: SMA20 +/- 2 population standard deviations (`ddof=0`).
+- Reversal: close above upper -> buy PE; below lower -> buy CE. Exit PE on close
+  below SMA20, CE on close above SMA20.
+- Breakout: close above upper -> buy CE; below lower -> buy PE. Exit CE on close
+  below SMA50, PE on close above SMA50. Equality is not a trigger.
+- Each setup has one separate PAPER position; opposite setups may coexist.
+  Signals while holding are logged/skipped; no same-bar re-entry after exit.
+  Any later outside-band close may signal again (a fresh crossing is not required).
+- Existing entry windows, weekly cutoff, expiry/ITM selection, spread caps,
+  lots, daily loss, loss cooldown, loss-streak and available trade-count controls
+  apply to this research ledger. Fixed option stops/targets and configured base/
+  promising max-hold exits remain eligible before MA exits. No pyramiding.
+  These research caps are NOT a shared portfolio cap with the original trader.
+- `PAPER_BB_HISTORICAL_WARMUP=true` fetches prior-session spot minutes from the
+  preceding seven calendar days through the existing paced Dhan adapter. Only
+  complete 375-minute sessions qualify; up to 100 closed 5m bars seed SMA20/SMA50.
+  `WARMUP_HISTORICAL` never triggers trades. `WARMUP_READY` records count,
+  readiness-observation times and last historical bar. Fetch/validation failures
+  log `WARMUP_DEGRADED`, block entries and abort nonzero after three attempts
+  (one for `--check`), while protective monitoring remains eligible.
+  Current-day validated bars are tagged `LIVE_STREAM` (transport is REST polling).
+  Disabling warm-up restores current-day-only readiness at 10:55/13:25.
+- PAPER entries use observed executable option asks; exits use observed sell
+  depth, never a theoretical underlying closing price. Entry spread caps do not
+  block sells. The earlier configured end or 15:00 IST overrides the video EOD rule.
+  Shutdown also requests flattening. Missing bids retain `OPEN_POSITION_UNPRICED`
+  with an operator alert, entry freeze and nonzero exit; prior-day open positions
+  require operator reconciliation. Active runners stop before fetching more bars
+  at cutoff. Read-only checks may observe later bars as `POST_CUTOFF_OBSERVATION`,
+  never as active trading or a confirmed flatten; their status is `OBSERVATION_ONLY`.
+- State and JSONL events are isolated under `artifacts/<INDEX>/bb_paper/`.
+  Atomic state, an OS lock and resume checks prevent duplicate positions.
+  Sampled executable-bid excursions are reported separately from unobserved
+  tick MFE/MAE/slippage. Fees and contract-note components remain `UNVERIFIED`;
+  net P&L is null. Printed `PAPER_EXIT` gross P&L is not a broker-confirmed fill.
+
+Read-only check (does not enable the runner or create positions):
+`py -3.13 bb_paper.py --check`.
+To deliberately run the separate PAPER strategy in PowerShell, set
+`$env:PAPER_BB_ENABLED="true"` and run `py -3.13 bb_paper.py`.
+`--max-cycles 1` bounds an enabled check; unlike `--check`, it can create PAPER
+positions if valid live signals and all gates pass, then attempts flattening.
+Do not restart the original worker for this module; it has no integration hook.
+Synchronize Windows time first; future-dated quotes remain rejected.
+
+### Optional BB-only shared risk and fee review
+
+The original trader is deliberately outside this coordinator. Leave
+`PAPER_BB_SHARED_RISK_ENABLED=false` unless explicitly testing all three BB runners.
+Supply the same absolute `PAPER_BB_RISK_DIR` and explicit `PAPER_BB_STARTING_EQUITY`,
+`PAPER_BB_GAP_BUFFER_POINTS`, `PAPER_BB_SLIPPAGE_BUFFER_POINTS`,
+`PAPER_BB_ENTRY_FEE_PER_LOT`, `PAPER_BB_EXIT_FEE_PER_LOT` in each workspace.
+No balance query or capital-tier override is used. Slippage is an assumed total
+points-per-unit buffer, not observed tick slippage. Fees are round-trip entry plus
+exit assumptions per lot, not broker-verified charges.
+
+Initialize each trading date once with `py -3.13 bb_risk.py --init`; this does
+not reset same-day halts or unresolved positions. All three BB participants must
+publish within 30 seconds; even a stopped participant becomes stale. SQLite
+`BEGIN IMMEDIATE` transactions reserve before local persistence. Missing, stale,
+busy, mismatched, corrupt or orphaned state blocks entries, not sell monitoring.
+An interrupted reservation requires explicit reconciliation, never automatic release.
+No shared-risk live runtime claim is made by unit-test results.
+
+Daily net is closed gross minus estimated fees/slippage plus executable-bid
+unrealized minus estimated open fees/slippage. Reaching
+`-min(5000, 0.01 * starting_equity)` latches the day's entry halt. Combined risk is
+`sum(max(0, bid - stop + gap + slippage) * qty + estimated_exit_fees)` and cannot
+exceed either `0.005 * equity` or the remaining daily-loss budget on reservation.
+Existing stricter per-index controls and configured lots remain unchanged;
+an oversized reservation is rejected, never resized upward.
+
+Run `py -3.13 bb_review.py artifacts\BANKNIFTY\bb_paper` (use this workspace's
+index name). It excludes `checks`, counts live-evaluation/closed-trade days rather
+than empty startups, and reports progress toward 20 sessions / 100 closed trades.
+Optional `--reconciliation local-fees.json` accepts
+`{"trades":[{"trade_id":"<report ID>","source_document":"<local reference>","fees":
+{"brokerage":0,"stt":0,"exchange":0,"sebi":0,"stamp_duty":0,"gst":0}}]}`.
+Enter actual allocated charges, including STT, not example zeroes. Every component
+must be supplied and nonnegative; unknown/duplicate IDs fail. Operator-supplied
+charges remain explicitly not independently verified. Modeled costs and
+fee-reconciled PAPER net are separate; broker-confirmed net remains null because
+PAPER fills are not broker fills. No fee schedule is guessed.
+
+Research caution: reversals can repeatedly fade a strong trend; breakouts can
+whipsaw in midday ranges. MA50 exits lag, and fixed risk/hold exits make this a
+safety-constrained variant, not an exact video replication. Opening volatility,
+afternoon reversals and expiry theta/gamma/spread changes must be evaluated
+separately. Compare out-of-sample net expectancy after verified costs, not win
+rate alone. No profitability claim is made.
+
 ![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 ![Status](https://img.shields.io/badge/Status-Development-orange.svg)
@@ -423,6 +523,10 @@ periods spend no DhanHQ rate-limit budget, and a single notice is printed per
 blocked period. It only gates entries: open positions keep evaluating stop,
 target, step trail, max hold and the 15:00 cutoff. An empty or malformed
 value fails at startup rather than allowing unrestricted entries.
+Pause notices show the effective windows after start/end overrides and the
+session cutoff, and the next eligible opening (not just the next raw window).
+`PAPER exit:` prints the completed trade's gross P&L on screen; fees remain unverified.
+
 `PAPER_LIVE_ENTRY_START_TIME` / `PAPER_LIVE_ENTRY_END_TIME`, when set, further
 narrow these windows. The unused `NO_TRADE_MIDDAY_START`/`END` settings do not
 gate entries; use `PAPER_LIVE_TRADING_WINDOWS`.
