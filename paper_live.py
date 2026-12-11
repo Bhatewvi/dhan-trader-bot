@@ -976,21 +976,31 @@ class PaperLive:
             self.log_quote_rejection(error, option_side, strike)
             raise
 
+    def effective_entry_windows(self, now):
+        earliest = PAPER_LIVE_ENTRY_START_TIME or clock_time.min
+        latest = min(
+            PAPER_LIVE_ENTRY_END_TIME or clock_time.max,
+            trading_deadline(now, TRADING_END_TIME).time(),
+        )
+        return tuple(
+            (max(start, earliest), min(end, latest))
+            for start, end in PAPER_LIVE_TRADING_WINDOWS
+            if max(start, earliest) < min(end, latest)
+        )
+
     def entry_window_open(self, now):
         current = now.astimezone(IST).time()
-        return (
-            now < trading_deadline(now, TRADING_END_TIME)
-            and (PAPER_LIVE_ENTRY_START_TIME is None or current >= PAPER_LIVE_ENTRY_START_TIME)
-            and (PAPER_LIVE_ENTRY_END_TIME is None or current < PAPER_LIVE_ENTRY_END_TIME)
-            and any(start <= current < end for start, end in PAPER_LIVE_TRADING_WINDOWS)
-        )
+        return any(start <= current < end for start, end in self.effective_entry_windows(now))
 
     def entry_pause_notice(self, now):
         current = now.astimezone(IST)
+        if self.entry_window_open(now):
+            return
+        effective = self.effective_entry_windows(now)
         next_start = next(
-            (start for start, _ in PAPER_LIVE_TRADING_WINDOWS if start > current.time()), None
+            (start for start, _ in effective if start > current.time()), None
         )
-        windows = ",".join(format_trading_window(window) for window in PAPER_LIVE_TRADING_WINDOWS) or "(none)"
+        windows = ",".join(format_trading_window(window) for window in effective) or "(none)"
         resume = (
             f"next window opens {next_start.isoformat(timespec='minutes')}"
             if next_start is not None else "no further window today"
