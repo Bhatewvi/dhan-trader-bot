@@ -1226,6 +1226,30 @@ def test_candles_supplies_previous_indicators_and_atr(tmp_path, monkeypatch):
     assert previous_candle is None
 
 
+def test_entry_pause_uses_effective_windows_and_ist(monkeypatch, capsys):
+    bot = object.__new__(PaperLive)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_TRADING_WINDOWS", (
+        (clock_time(9, 25), clock_time(11, 30)),
+        (clock_time(13, 30), clock_time(14, 20)),
+    ))
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", clock_time(9, 45))
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "15:00")
+    now = datetime.fromisoformat("2026-12-11T09:30:00+05:30")
+    assert not bot.entry_window_open(now)
+    bot.entry_pause_notice(now)
+    message = capsys.readouterr().out
+    assert "09:45-11:30,13:30-14:20" in message
+    assert "next window opens 09:45" in message
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", clock_time(9, 25))
+    assert bot.entry_window_open(now)
+    assert bot.entry_window_open(datetime.fromisoformat("2026-12-11T04:00:00+00:00"))
+    bot.entry_pause_notice(now)
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(paper_live, "TRADING_END_TIME", "11:00")
+    bot.entry_pause_notice(now.replace(hour=11, minute=15))
+    assert "no further window today" in capsys.readouterr().out
+
+
 def test_entry_window_is_start_inclusive_and_end_exclusive(tmp_path, monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_START_TIME", clock_time(9, 45))
     monkeypatch.setattr(paper_live, "PAPER_LIVE_ENTRY_END_TIME", clock_time(15, 0))
@@ -1812,7 +1836,7 @@ def test_default_strike_helpers_use_configured_nifty_interval():
 
 
 @pytest.mark.parametrize(("exit_bid", "expected"), [(142, 2460), (79, -1320)])
-def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bid, expected):
+def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bid, expected, capsys):
     current = datetime.now(IST).replace(microsecond=0)
     master = pd.DataFrame([{
         "SEM_EXM_EXCH_ID": "NSE", "SEM_SEGMENT": "D",
@@ -1843,6 +1867,7 @@ def test_paper_trade_uses_option_bid_ask_and_reports_gross_pnl(tmp_path, exit_bi
     bot.maybe_exit()
     assert bot.position is None
     assert bot.report["closed_trades"][0]["gross_pnl"] == expected
+    assert f"gross P&L {expected:+.2f}" in capsys.readouterr().out
     assert bot.report["closed_trades"][0]["net_pnl"] is None
     assert bot.report["closed_trades"][0]["entry_quote"]["best_bid"] == 100
     assert bot.report["closed_trades"][0]["entry_quote"]["best_ask"] == 101

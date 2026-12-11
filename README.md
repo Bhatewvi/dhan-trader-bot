@@ -298,6 +298,10 @@ periods spend no DhanHQ rate-limit budget, and a single notice is printed per
 blocked period. It only gates entries: open positions keep evaluating stop,
 target, step trail, max hold and the 15:00 cutoff. An empty or malformed
 value fails at startup rather than allowing unrestricted entries.
+Pause notices show the effective windows after start/end overrides and the
+session cutoff, and the next eligible opening (not just the next raw window).
+`PAPER exit:` prints the completed trade's gross P&L on screen; fees remain unverified.
+
 `PAPER_LIVE_ENTRY_START_TIME` / `PAPER_LIVE_ENTRY_END_TIME`, when set, further
 narrow these windows. The unused `NO_TRADE_MIDDAY_START`/`END` settings do not
 gate entries; use `PAPER_LIVE_TRADING_WINDOWS`.
