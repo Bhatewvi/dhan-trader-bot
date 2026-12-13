@@ -32,6 +32,8 @@ minutes fail closed; no ticks or closing fills are synthesized.
   log `WARMUP_DEGRADED`, block entries and abort nonzero after three attempts
   (one for `--check`), while protective monitoring remains eligible.
   Current-day validated bars are tagged `LIVE_STREAM` (transport is REST polling).
+  An enabled runner started before 09:20 IST warms up, then waits for the first
+  completed five-minute bar while preserving protective exit checks.
   Disabling warm-up restores current-day-only readiness at 10:55/13:25.
 - PAPER entries use observed executable option asks; exits use observed sell
   depth, never a theoretical underlying closing price. Entry spread caps do not
@@ -549,7 +551,8 @@ at its deadline and records `DAILY_CUTOFF` exits at 15:00 IST or
 `SESSION_CUTOFF` exits at an earlier configured close, using actual valid quote
 depth and execution time, never a backdated fill. Unavailable or stale quotes
 leave an explicit `OPEN_POSITION_UNPRICED` report rather than a fabricated
-closure. Network delays can delay square-off; an exact fill time is not
+closure, and the runner exits nonzero so operators can reconcile it.
+Network delays can delay square-off; an exact fill time is not
 guaranteed. The original paper flow has a dedicated cutoff timer, independent
 of its minute heartbeat, and allows closing sells even after its daily entry
 loss limit. Live-order guards are unchanged.
@@ -655,6 +658,8 @@ minimum profit plus an estimated fee cushion. It is blocked during midday chop,
 after `PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST`, and whenever protective exit
 evaluation has set `EXIT_PENDING`. Protective exits remain independent and win
 over pending scale-ins. The stop is ratcheted only upward, never widened.
+Entry windows, the session deadline and these cutoff gates are rechecked after
+the quote arrives; a delayed quote cannot authorize a now-ineligible scale-in.
 
 Pyramid telemetry is stored in the paper report as tranche state, quantity,
 blended average, and `NOT_OBSERVED` scale-in fill/slippage markers. Broker
