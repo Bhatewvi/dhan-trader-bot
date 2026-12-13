@@ -254,6 +254,53 @@ def test_disabled_and_read_only_adapter_cannot_send_orders(monkeypatch, clock, c
         bb.check_guards()
 
 
+@pytest.mark.parametrize("scenario", ["missing_token", "rejected_token", "rejected_refresh"])
+def test_broker_recovers_auth_once_before_market_data(monkeypatch, clock, scenario):
+    saved = Mock()
+    saved.get_client_id.return_value = "client"
+    saved.get_access_token.return_value = "old-token"
+    fresh = Mock()
+    fresh.get_client_id.return_value = "client"
+    fresh.get_access_token.return_value = "fresh-token"
+    credentials = Mock(client_id="client", access_token="fresh-token")
+    get_context = Mock(side_effect=ValueError("No access token") if scenario != "rejected_token" else None,
+                       return_value=saved)
+    if scenario == "rejected_token":
+        get_context.side_effect = None
+    verify = Mock(return_value={"dhanClientId": "client"})
+    if scenario == "rejected_token":
+        verify.side_effect = [bb.paper.ExpiredTokenError("rejected"), {"dhanClientId": "client"}]
+    elif scenario == "rejected_refresh":
+        verify.side_effect = bb.paper.ExpiredTokenError("fresh token rejected")
+    recover = Mock(return_value=credentials)
+    master = Mock(return_value=object())
+    client = Mock()
+    monkeypatch.setattr(bb.config, "get_dhan_context", get_context)
+    monkeypatch.setattr(bb.paper, "get_client_id", lambda: "client")
+    monkeypatch.setattr(bb.paper, "recover_access_token", recover)
+    monkeypatch.setattr(bb.paper, "DhanContext", Mock(return_value=fresh))
+    monkeypatch.setattr(bb.paper, "verify_profile", verify)
+    monkeypatch.setattr(bb.paper, "load_master", master)
+    monkeypatch.setattr(bb.paper, "dhanhq", Mock(return_value=client))
+    monkeypatch.setattr(bb, "ReadOnlyHTTP", Mock())
+    monkeypatch.setattr(bb.paper, "select_index", Mock(return_value="13"), raising=False)
+    monkeypatch.setattr(bb.paper, "resolve_index_security_id", Mock(return_value="51"))
+    if scenario == "rejected_refresh":
+        with pytest.raises(bb.paper.ExpiredTokenError):
+            bb.Broker()
+        master.assert_not_called()
+        verify.assert_called_once_with("client", "fresh-token")
+    else:
+        broker = bb.Broker()
+        broker.close()
+        master.assert_called_once()
+        assert verify.call_args_list[-1].args == ("client", "fresh-token")
+    assert recover.call_count == 1
+    assert recover.call_args.kwargs["interactive"] is False
+    if scenario == "rejected_token":
+        assert recover.call_args.kwargs["rejected_token"] == "old-token"
+
+
 @pytest.mark.parametrize(("index", "hour", "minute", "allowed"), [
     ("BANKNIFTY", 9, 30, True), ("NIFTY", 9, 30, True),
     ("SENSEX", 9, 30, True), ("NIFTY", 11, 1, False),
@@ -416,6 +463,38 @@ def test_warmup_failure_is_explicit_and_never_opens_positions(tmp_path, clock, b
     broker.contract.assert_not_called()
     assert '"event": "WARMUP_DEGRADED"' in capsys.readouterr().out
     broker.close.assert_called_once()
+
+
+def test_enabled_runner_warms_before_open_without_fetching_incomplete_live_bars(
+    tmp_path, clock, broker, monkeypatch, capsys,
+):
+    clock[0] = clock[0].replace(hour=9, minute=14, second=59)
+    monkeypatch.setattr(bb, "__file__", str(tmp_path / "bb_paper.py"))
+    monkeypatch.setattr(bb, "Broker", lambda: broker)
+    monkeypatch.setenv("PAPER_BB_HISTORICAL_WARMUP", "true")
+    monkeypatch.setenv("PAPER_BB_ENABLED", "true")
+    payload, now = history()
+    broker.warmup.return_value = bb.historical_seed(payload, now)
+    assert bb.main(["--max-cycles", "1"]) == 0
+    broker.warmup.assert_called_once()
+    broker.bars.assert_not_called()
+    broker.contract.assert_not_called()
+    output = capsys.readouterr().out
+    assert '"event": "WARMUP_READY"' in output
+    assert '"event": "PREOPEN_WAIT"' in output
+
+
+def test_preopen_wait_transitions_to_first_completed_bar(tmp_path, clock, broker, monkeypatch):
+    clock[0] = clock[0].replace(hour=9, minute=19, second=55)
+    monkeypatch.setattr(bb, "__file__", str(tmp_path / "bb_paper.py"))
+    monkeypatch.setattr(bb, "Broker", lambda: broker)
+    monkeypatch.setenv("PAPER_BB_ENABLED", "true")
+    monkeypatch.setattr(bb.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + timedelta(seconds=seconds)))
+    broker.bars.side_effect = lambda now, **kwargs: bar(now, 100)
+    assert bb.main(["--max-cycles", "2"]) == 0
+    assert clock[0].time() == time(9, 20)
+    broker.bars.assert_called_once()
+    broker.contract.assert_not_called()
 
 
 def test_shared_risk_failure_does_not_block_protective_exit(tmp_path, clock, broker):

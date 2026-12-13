@@ -1543,7 +1543,9 @@ class PaperLive:
             return
         if now.time() >= PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST:
             return
-        if time(11, 30) <= now.time() < time(13, 30):
+        if (clock_time(11, 30) <= now.time() < clock_time(13, 30)
+                or not self.entry_window_open(now)
+                or (self.entry_deadline is not None and now >= self.entry_deadline)):
             return
         tranches = position.setdefault("tranches", [])
         max_legs = PAPER_LIVE_PYRAMID_MAX_LEGS
@@ -1570,6 +1572,17 @@ class PaperLive:
                 position["security_id"], step_qty, "buy", quote_details,
                 option_side=position.get("side"), strike=position.get("strike"),
             )
+            now = datetime.now(IST)
+            if (
+                self.position is not position or position.get("state") == "EXIT_PENDING"
+                or self.weekly_entry_cutoff_blocks_entry(now)
+                or now.time() >= PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST
+                or clock_time(11, 30) <= now.time() < clock_time(13, 30)
+                or not self.entry_window_open(now)
+                or (self.entry_deadline is not None and now >= self.entry_deadline)
+            ):
+                logger.info("PAPER_PYRAMID_BLOCKED index=%s reason=ENTRY_GATE_CHANGED_DURING_QUOTE", INDEX_SYMBOL)
+                return
             eligible, gain, cushion = pyramid_profit_eligible(
                 tranches, bid, PAPER_LIVE_PYRAMID_MIN_PROFIT_POINTS
             )
@@ -1930,6 +1943,8 @@ def main():
             )
             bot.persist()
             print(f"Paper session ended; report: {report_path}", flush=True)
+        if bot.position:
+            raise SystemExit(f"{INDEX_SYMBOL} OPEN_POSITION_UNPRICED: operator reconciliation required")
 
 
 if __name__ == "__main__":

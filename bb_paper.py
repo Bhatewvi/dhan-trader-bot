@@ -153,10 +153,18 @@ class ReadOnlyHTTP(paper.PaperMarketDataHTTP):
 class Broker:
     def __init__(self):
         check_guards()
-        context = config.get_dhan_context()
+        recovered = False
+        try:
+            context = config.get_dhan_context()
+        except ValueError:
+            credentials = paper.recover_access_token(paper.get_client_id(), interactive=False)
+            context = paper.DhanContext(credentials.client_id, credentials.access_token)
+            recovered = True
         try:
             profile = paper.verify_profile(context.get_client_id(), context.get_access_token())
         except paper.ExpiredTokenError:
+            if recovered:
+                raise
             credentials = paper.recover_access_token(
                 context.get_client_id(), interactive=False,
                 rejected_token=context.get_access_token(),
@@ -619,6 +627,18 @@ def main(argv=None):
                                      sma50_ready_at=ready_at, last_warmup_bar=seed.index[-1].isoformat(),
                                      simulated_trades=0)
                         seed_ready = True
+                    now = datetime.now(paper.IST)
+                    first_bar_ready = datetime.combine(
+                        now.date(), paper.START, tzinfo=paper.IST,
+                    ) + timedelta(minutes=5)
+                    if not args.check and now < first_bar_ready:
+                        ledger.event("PREOPEN_WAIT", first_completed_bar_at=first_bar_ready.isoformat(),
+                                     entry_eligible=False, protective_exits_eligible=True)
+                        cycles += 1
+                        if args.max_cycles and cycles >= args.max_cycles:
+                            break
+                        time.sleep(min(5, (first_bar_ready - now).total_seconds()))
+                        continue
                     bars = broker.bars(now, observation_only=args.check and now >= trading_deadline(now, config.TRADING_END_TIME))
                     ledger.evaluate(bars, broker, datetime.now(paper.IST), allow_entries=not args.check)
                     failures = 0
