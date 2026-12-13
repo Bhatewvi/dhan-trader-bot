@@ -261,7 +261,8 @@ def test_main_does_not_run_a_separate_market_token_login_loop(
     monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
 
-    paper_live.main()
+    with pytest.raises(SystemExit, match="OPEN_POSITION_UNPRICED"):
+        paper_live.main()
     assert len(transports) == 1
     assert bot.report["status"] == "OPEN_POSITION_UNPRICED"
     recover.assert_not_called()
@@ -2018,14 +2019,20 @@ def test_cutoff_forces_exit_but_never_fabricates_an_unpriced_fill(
     bot.client.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize("unpriced", [False, True])
 def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, unpriced
 ):
     bot = make_entry_bot(tmp_path)
     bot.maybe_enter(LONG_SIGNAL, NOW)
     clock = [NOW.replace(hour=14, minute=59, second=59)]
     bot.position["entry_time"] = clock[0].isoformat()
-    bot.quote = Mock(side_effect=lambda *args, **kwargs: (100, 101, clock[0]))
+    def exit_quote(*args, **kwargs):
+        if unpriced:
+            raise ValueError("Missing executable bid")
+        return 100, 101, clock[0]
+
+    bot.quote = Mock(side_effect=exit_quote)
     bot.candles = Mock()
 
     class FakeDatetime(datetime):
@@ -2055,16 +2062,27 @@ def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
     monkeypatch.setattr(paper_live.time, "sleep", sleep)
     monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "60"])
-    paper_live.main()
+    if unpriced:
+        with pytest.raises(SystemExit) as exit_error:
+            paper_live.main()
+        assert exit_error.value.code != 0
+    else:
+        paper_live.main()
 
     cutoff = NOW.replace(hour=15, minute=0)
     assert clock[0] == cutoff
     assert factory.call_args.kwargs["entry_deadline"] == cutoff
-    bot.candles.assert_called_once_with(cutoff - timedelta(seconds=1))
+    if not unpriced:
+        bot.candles.assert_called_once_with(cutoff - timedelta(seconds=1))
     saved = json.loads(bot.report_path.read_text())
-    assert saved["open_position"] is None
-    assert saved["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
-    assert saved["status"] == "FINISHED"
+    if unpriced:
+        assert saved["open_position"] is not None
+        assert not saved["closed_trades"]
+        assert saved["status"] == "OPEN_POSITION_UNPRICED"
+    else:
+        assert saved["open_position"] is None
+        assert saved["closed_trades"][0]["exit_reason"] == "DAILY_CUTOFF"
+        assert saved["status"] == "FINISHED"
     bot.client.place_order.assert_not_called()
 
 
@@ -2186,19 +2204,25 @@ def test_restart_stops_verified_absolute_script_only(tmp_path):
     directory = tmp_path / "paper runner"
     directory.mkdir()
     script = directory / "paper_live.py"
-    script.write_text("import time\ntime.sleep(12)\n", encoding="utf-8")
+    script.write_text("import sys\nsys.stdin.read()\n", encoding="utf-8")
     python = getattr(sys, "_base_executable", sys.executable)
-    runner = subprocess.Popen([python, "-u", str(script)])
-    paper_live.stop_paper_processes([runner.pid], script)
-    assert runner.wait(timeout=10) != 0
+    runner = subprocess.Popen([python, "-u", str(script)], stdin=subprocess.PIPE)
+    try:
+        paper_live.stop_paper_processes([runner.pid], script)
+        assert runner.wait(timeout=10) != 0
+    finally:
+        runner.communicate(input=b"" if runner.poll() is None else None, timeout=20)
 
-    unrelated = subprocess.Popen([python, "-c", "import time; time.sleep(3)", str(script)])
+    unrelated = subprocess.Popen(
+        [python, "-c", "import sys; sys.stdin.read()", str(script)], stdin=subprocess.PIPE,
+    )
     try:
         with pytest.raises(RuntimeError, match="Cannot verify"):
             paper_live.stop_paper_processes([unrelated.pid], script)
         assert unrelated.poll() is None
     finally:
-        assert unrelated.wait(timeout=10) == 0
+        unrelated.communicate(input=b"", timeout=20)
+        assert unrelated.returncode == 0
 
 
 def test_entry_is_blocked_after_session_deadline(tmp_path):
@@ -2465,17 +2489,20 @@ def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
 def test_status_batch_detects_only_its_workspace_runner(tmp_path):
     shutil.copyfile(Path(__file__).parents[1] / "paper_status.bat", tmp_path / "paper_status.bat")
     script = tmp_path / "paper_live.py"
-    script.write_text("import time\ntime.sleep(8)\n", encoding="utf-8")
+    script.write_text("import sys\nsys.stdin.read()\n", encoding="utf-8")
     python = getattr(sys, "_base_executable", sys.executable)
-    runner = subprocess.Popen([python, "-u", str(script)])
-    result = subprocess.run(
-        [os.environ["COMSPEC"], "/d", "/c", "paper_status.bat"],
-        cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=20,
-    )
-    assert result.returncode == 0
-    assert "Running" in result.stdout
-    assert str(runner.pid) in result.stdout
-    assert runner.wait(timeout=12) == 0
+    runner = subprocess.Popen([python, "-u", str(script)], stdin=subprocess.PIPE)
+    try:
+        result = subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", "paper_status.bat"],
+            cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=20,
+        )
+        assert result.returncode == 0
+        assert "Running" in result.stdout
+        assert str(runner.pid) in result.stdout
+    finally:
+        runner.communicate(input=b"", timeout=20)
+    assert runner.returncode == 0
     result = subprocess.run(
         [os.environ["COMSPEC"], "/d", "/c", "paper_status.bat"],
         cwd=tmp_path, input="\n", capture_output=True, text=True, timeout=20,
