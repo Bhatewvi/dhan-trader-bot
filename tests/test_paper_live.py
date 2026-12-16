@@ -2053,6 +2053,7 @@ def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
 
     bot.quote = Mock(side_effect=exit_quote)
     bot.candles = Mock()
+    bot.warmup_candles = Mock()
 
     class FakeDatetime(datetime):
         @classmethod
@@ -2091,6 +2092,7 @@ def test_main_stops_at_cutoff_and_closes_position_even_with_long_duration(
     cutoff = NOW.replace(hour=15, minute=0)
     assert clock[0] == cutoff
     assert factory.call_args.kwargs["entry_deadline"] == cutoff
+    bot.warmup_candles.assert_not_called()
     if not unpriced:
         bot.candles.assert_called_once_with(cutoff - timedelta(seconds=1))
     saved = json.loads(bot.report_path.read_text())
@@ -2446,6 +2448,140 @@ def test_startup_retries_partial_master_stream(tmp_path, monkeypatch, capsys, ex
     bot.client.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize("failure", [
+    requests.exceptions.ChunkedEncodingError("partial response"),
+    paper_live.IncompleteRead(b"partial"),
+    paper_live.ProtocolError("partial response"),
+    ValueError("Historical candles do not start at market open"),
+])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_startup_history_retries_or_exits_nonzero(
+    tmp_path, monkeypatch, capsys, failure, exhausted
+):
+    clock = [NOW]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "token"
+    bot = Mock(position=None, report={})
+    bot.warmup_candles.side_effect = failure if exhausted else [failure, None]
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "SENSEX")
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "token_rejected", lambda _: False)
+    monkeypatch.setattr(paper_live, "verify_profile", lambda *_: {"dhanClientId": "client"})
+    monkeypatch.setattr(paper_live, "load_master", lambda: None)
+    monkeypatch.setattr(paper_live, "resolve_index_security_id", lambda *_: "51")
+    monkeypatch.setattr(paper_live, "select_future", lambda *_: "2")
+    monkeypatch.setattr(paper_live, "dhanhq", lambda _: Mock())
+    monkeypatch.setattr(paper_live, "PaperMarketDataHTTP", Mock())
+    monkeypatch.setattr(paper_live, "PaperLive", Mock(return_value=bot))
+    monkeypatch.setattr(paper_live.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + timedelta(seconds=seconds)))
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "2"])
+
+    if exhausted:
+        with pytest.raises(RuntimeError, match=r"charts/intraday.*4 attempts"):
+            paper_live.main()
+        assert bot.report["status"] == "ERROR"
+        bot.candles.assert_not_called()
+    else:
+        paper_live.main()
+        assert bot.report["status"] == "FINISHED"
+        bot.candles.assert_called()
+    assert bot.warmup_candles.call_count == (4 if exhausted else 2)
+    assert f"index={paper_live.INDEX_SYMBOL} endpoint=/v2/charts/intraday" in capsys.readouterr().out
+    bot.client.place_order.assert_not_called()
+
+
+def test_startup_warmup_rejects_empty_live_history(tmp_path):
+    bot = PaperLive(Mock(), pd.DataFrame(), "2", tmp_path / "report.json")
+    bot.request_data = Mock(return_value={key: [] for key in (
+        "timestamp", "open", "high", "low", "close", "volume",
+    )})
+    with pytest.raises(ValueError, match="No completed session candles"):
+        bot.warmup_candles()
+    bot.client.place_order.assert_not_called()
+
+
+def test_startup_does_not_report_ready_after_deadline(monkeypatch, capsys):
+    clock = [NOW]
+    deadline = NOW + timedelta(minutes=1)
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    bot = Mock()
+    bot.warmup_candles.side_effect = lambda: clock.__setitem__(0, deadline)
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    with pytest.raises(RuntimeError, match="stopped before data became available"):
+        paper_live.startup_history_warmup(bot, deadline, lambda: False)
+    assert "STARTUP_READY" not in capsys.readouterr().out
+
+
+def test_startup_history_aborts_on_permanent_http_rejection(monkeypatch, capsys):
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    response = requests.Response()
+    response.status_code = 403
+    bot = Mock()
+    bot.warmup_candles.side_effect = requests.HTTPError("forbidden", response=response)
+    monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
+    monkeypatch.setattr(paper_live.time, "sleep", Mock())
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        paper_live.startup_history_warmup(bot, NOW + timedelta(minutes=1), lambda: False)
+    bot.warmup_candles.assert_called_once()
+    paper_live.time.sleep.assert_not_called()
+    assert "STARTUP_ABORT" in capsys.readouterr().out
+
+
+def test_startup_failure_exits_nonzero_without_aborting_other_process():
+    code = """
+import sys
+from datetime import datetime, timedelta
+from unittest.mock import Mock
+import paper_live as p
+class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 12, 16, 10, 0, tzinfo=p.IST)
+p.datetime = Clock
+p.INDEX_SYMBOL = sys.argv[1]
+p.time.sleep = lambda seconds: None
+bot = Mock()
+if sys.argv[2] == "fail":
+    bot.warmup_candles.side_effect = p.IncompleteRead(b"partial")
+p.startup_history_warmup(bot, Clock.now() + timedelta(minutes=1), lambda: False)
+"""
+    env = os.environ.copy()
+    env.update(TRADING_MODE="PAPER", LIVE_TRADING_MODE="false", ALLOW_LIVE_ORDERS="false")
+    failing = subprocess.Popen(
+        [sys.executable, "-c", code, "SENSEX", "fail"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    healthy = subprocess.Popen(
+        [sys.executable, "-c", code, "SENSEX", "ok"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    failed_out, _ = failing.communicate(timeout=60)
+    healthy_out, _ = healthy.communicate(timeout=60)
+    assert failing.returncode != 0
+    assert "index=SENSEX endpoint=/v2/charts/intraday attempt=4/4 reason=IncompleteRead" in failed_out
+    assert healthy.returncode == 0
+    assert "STARTUP_READY index=SENSEX" in healthy_out
+
+
 def test_sdk_transport_failure_remains_transient():
     with pytest.raises(paper_live.DhanTransientDataError):
         paper_live.response_data({
@@ -2480,6 +2616,9 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
         def candles(self, now):
             calls.append(("candle", now))
 
+        def warmup_candles(self):
+            calls.append(("warmup", clock[0]))
+
         def persist(self):
             pass
 
@@ -2505,10 +2644,11 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
     monkeypatch.setattr(paper_live, "PaperLive", FakeBot)
     monkeypatch.setattr(paper_live.time, "sleep", sleep)
     monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "1"])
+    monkeypatch.setattr(sys, "argv", ["paper_live.py", "--duration-minutes", "2"])
     paper_live.main()
     assert [name for name, _ in calls].count("profile") == 2
     assert all(when.time() >= NOW.replace(hour=9, minute=15).time() for _, when in calls)
+    assert next(when for name, when in calls if name == "warmup").time() >= clock_time(9, 16)
     assert any(name == "candle" for name, _ in calls)
 
 

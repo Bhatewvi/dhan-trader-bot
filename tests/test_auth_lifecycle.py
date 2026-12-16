@@ -100,6 +100,28 @@ def test_missing_token_can_use_explicitly_enabled_generation(monkeypatch, existi
     generate.assert_called_once_with(client_id="client")
 
 
+def test_rejected_token_refresh_is_verified_persisted_and_reused(monkeypatch):
+    monkeypatch.setenv("DHAN_CLIENT_ID", "client")
+    monkeypatch.setenv("DHAN_ACCESS_TOKEN", "old-token")
+    monkeypatch.setenv("DHAN_PIN", "123456")
+    monkeypatch.setenv("DHAN_TOTP_CODE", "654321")
+    auth.save_credentials(auth.DhanCredentials("client", "old-token"))
+    http = Mock(side_effect=[
+        (200, {"accessToken": "new-token"}),
+        (200, {"dhanClientId": "client"}),
+    ])
+    monkeypatch.setattr(auth, "_http_json", http)
+
+    fresh = auth.recover_access_token("client", rejected_token="old-token")
+    reused = auth.recover_access_token("client", rejected_token="old-token")
+
+    assert fresh.access_token == reused.access_token == "new-token"
+    assert auth.load_credentials().access_token == "new-token"
+    assert http.call_count == 2
+    assert urlsplit(http.call_args_list[0].args[1]).path == "/app/generateAccessToken"
+    assert http.call_args_list[1].kwargs["headers"]["access-token"] == "new-token"
+
+
 def test_explicit_credentials_are_checked_instead_of_environment_token(monkeypatch):
     now = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
     monkeypatch.setenv("DHAN_ACCESS_TOKEN", _jwt(now + timedelta(hours=2)))
