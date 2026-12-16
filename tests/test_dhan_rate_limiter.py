@@ -13,6 +13,11 @@ from urllib3.exceptions import ProtocolError
 import dhan_rate_limiter as limiter
 
 
+@pytest.fixture(autouse=True)
+def initialized_test_directory(tmp_path):
+    (tmp_path / "dhan_rate_state.json").write_text("{}", encoding="utf-8")
+
+
 class SharedClock:
     def __init__(self, value):
         self.value = value
@@ -334,13 +339,33 @@ def test_corrupt_state_blocks_requests_and_releases_lock(monkeypatch, tmp_path, 
         limiter.paced_call("/marketfeed/quote", send)
     send.assert_not_called()
     state.unlink()
+    with pytest.raises(RuntimeError, match="Missing Dhan shared rate state"):
+        limiter.paced_call("/marketfeed/quote", send)
+    send.assert_not_called()
+    limiter.initialize_shared_rate_state()
     limiter.paced_call("/marketfeed/quote", send)
     send.assert_called_once()
+
+
+def test_initialize_missing_state_paces_and_never_overwrites(monkeypatch, tmp_path, clock):
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path))
+    state = tmp_path / "dhan_rate_state.json"
+    state.unlink()
+    limiter.initialize_shared_rate_state()
+    saved = state.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="already exists"):
+        limiter.initialize_shared_rate_state()
+    assert state.read_text(encoding="utf-8") == saved
+    limiter.paced_call("/optionchain", lambda: None)
+    assert clock.now == pytest.approx(100.0 + limiter.INTERVALS["chain"])
 
 
 def test_blank_directory_uses_shared_user_default(monkeypatch, tmp_path, clock):
     monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", "")
     monkeypatch.setattr(limiter.Path, "home", lambda: tmp_path)
+    default_dir = tmp_path / ".dhan_trader_bot"
+    default_dir.mkdir()
+    (default_dir / "dhan_rate_state.json").write_text("{}", encoding="utf-8")
     limiter.paced_call("/orders", lambda: None)
     assert (tmp_path / ".dhan_trader_bot" / "dhan_api.lock").is_file()
     monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", "relative-directory")
