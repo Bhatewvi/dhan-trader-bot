@@ -673,6 +673,20 @@ All three projects use the same `dhan_rate_limiter.py` protocol. By default,
 blank by default; an override must be the same absolute directory for every bot
 under the same Windows user. No credentials or account IDs are stored there.
 
+Missing or corrupt pacing state blocks requests. For first use, or after an
+operator has reconciled missing state and stopped uncoordinated Dhan clients,
+initialize it once from any one workspace, using that workspace's configured
+shared directory:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import config; from dhan_rate_limiter import initialize_shared_rate_state; initialize_shared_rate_state(); print('Shared pacing state initialized')"
+```
+
+Initialization takes the shared lock and starts conservative pacing intervals;
+it sends no requests and refuses to overwrite an existing file, including a
+corrupt one. Investigate existing invalid state rather than silently resetting
+it. This lock cannot coordinate clients using a different directory.
+
 An OS file lock (`msvcrt.locking` on Windows, `flock` on POSIX) covers each
 complete HTTP request/response, but is released while waiting for a pacing slot.
 Callers reacquire the gate and recheck the slot before sending; retry backoff
