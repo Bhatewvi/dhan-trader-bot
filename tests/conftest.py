@@ -26,8 +26,10 @@ def pytest_unconfigure(config):
 
 
 @pytest.fixture(autouse=True)
-def isolate_auth_cache(monkeypatch, tmp_path):
-    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path / "shared_dhan"))
+def isolate_auth_cache(monkeypatch, tmp_path, tmp_path_factory):
+    shared = tmp_path_factory.mktemp("shared_dhan")
+    (shared / "dhan_rate_state.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(shared))
     import auth
 
     monkeypatch.setattr(auth, "TOKEN_FILE", tmp_path / ".dhan_token.json")

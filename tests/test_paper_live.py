@@ -1407,6 +1407,25 @@ def test_open_position_exits_normally_during_midday_lull(
     bot.client.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize(("hour", "minute"), [(11, 30), (14, 20)])
+@pytest.mark.parametrize("exit_reason", ["STOP_LOSS", "TARGET"])
+def test_entry_pause_boundary_keeps_protective_exits_active(
+    tmp_path, monkeypatch, window_clock, hour, minute, exit_reason
+):
+    bot = lull_position(tmp_path, monkeypatch, window_clock)
+    window_clock[0] = at_ist(hour, minute)
+    assert not bot.entry_window_open(window_clock[0])
+    entry = bot.position["entry_price"]
+    level = bot.position["stop_loss"] if exit_reason == "STOP_LOSS" else bot.position["target"]
+    set_exit_bid(bot, level - entry, window_clock[0])
+    bot.maybe_exit()
+    assert bot.report["closed_trades"][0]["exit_reason"] == exit_reason
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    assert bot.position is None
+    assert bot.client.option_chain.call_count == 1
+    bot.client.place_order.assert_not_called()
+
+
 @pytest.mark.parametrize(("setting", "held_seconds", "gain", "reason"), [
     (0, 1800, 5, "MAX_HOLD"),
     (2400, 1799, -1, None),
@@ -2258,6 +2277,32 @@ def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monk
     monkeypatch.setattr(paper_live, "datetime", FakeDatetime)
     bot.maybe_enter({"close": 110, "ema_9": 100, "vwap": 105, "rsi": 70}, NOW)
     assert bot.position is None
+
+
+def test_startup_with_missing_shared_rate_state_sends_no_request(tmp_path, monkeypatch):
+    import auth
+
+    context = Mock()
+    context.get_client_id.return_value = "client"
+    context.get_access_token.return_value = "token"
+    send = Mock()
+    master = Mock()
+    monkeypatch.setenv("DHAN_SHARED_LOCK_DIR", str(tmp_path / "missing_shared"))
+    monkeypatch.setattr(paper_live, "REPORT_DIR", tmp_path)
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
+    monkeypatch.setattr(paper_live, "get_dhan_context", lambda: context)
+    monkeypatch.setattr(paper_live, "token_rejected", lambda _: False)
+    monkeypatch.setattr(paper_live, "load_master", master)
+    monkeypatch.setattr(auth, "_unpaced_http_json", send)
+    monkeypatch.setattr(paper_live.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["paper_live.py"])
+
+    with pytest.raises(RuntimeError, match="Missing Dhan shared rate state"):
+        paper_live.main()
+
+    send.assert_not_called()
+    master.assert_not_called()
+    assert not list(tmp_path.glob("paper_live_*.json"))
 
 
 @pytest.mark.parametrize("recovery", ["success", "missing_totp", "rejected", "transient", "http400"])

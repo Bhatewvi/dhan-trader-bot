@@ -83,7 +83,7 @@ class RequestPacer:
         try:
             self.state = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            self.state = {}
+            raise RuntimeError("Missing Dhan shared rate state; requests blocked") from None
         except (ValueError, UnicodeError):
             raise RuntimeError("Invalid Dhan shared rate state; requests blocked") from None
         if not isinstance(self.state, dict):
@@ -142,12 +142,45 @@ class RequestPacer:
                 os.unlink(name)
 
 
-@contextmanager
-def request_slot(url, bucket=None):
+def shared_rate_directory():
     configured = os.getenv("DHAN_SHARED_LOCK_DIR", "").strip()
     directory = Path(configured).expanduser() if configured else Path.home() / ".dhan_trader_bot"
     if not directory.is_absolute():
         raise ValueError("DHAN_SHARED_LOCK_DIR must be an absolute shared directory")
+    return directory
+
+
+def initialize_shared_rate_state():
+    directory = shared_rate_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "dhan_api.lock").open("a+b") as handle:
+        while True:
+            with _THREAD_LOCK:
+                try:
+                    _lock(handle)
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                else:
+                    try:
+                        stamp = {"monotonic": time.monotonic(), "epoch": time.time()}
+                        state = {bucket: stamp for bucket in INTERVALS}
+                        try:
+                            with (directory / "dhan_rate_state.json").open("x", encoding="utf-8") as state_file:
+                                json.dump(state, state_file, allow_nan=False)
+                                state_file.flush()
+                                os.fsync(state_file.fileno())
+                        except FileExistsError:
+                            raise RuntimeError("Dhan shared rate state already exists; initialization refused") from None
+                        return
+                    finally:
+                        _lock(handle, unlock=True)
+            time.sleep(0.05)
+
+
+@contextmanager
+def request_slot(url, bucket=None):
+    directory = shared_rate_directory()
     directory.mkdir(parents=True, exist_ok=True)
     selected_bucket = bucket or endpoint_bucket(url)
     # Locking beyond EOF is supported; seeding a byte races other lock holders.
