@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 from dhanhq import DhanContext, dhanhq
 from dhan_rate_limiter import PacedDhanHTTP
+from urllib3.exceptions import ProtocolError, TimeoutError as Urllib3TimeoutError
 
 from auth import (
     AUTO_LOGIN_PAUSE_MESSAGE,
@@ -1635,15 +1636,18 @@ class PaperLive:
             self.log_step_trail(position, reason, bid, now, exit_price=bid)
         print(f"PAPER exit: {reason}, bid {bid:.2f}, gross P&L {pnl:+.2f}", flush=True)
 
-    def candles(self, now):
-        if PAPER_LIVE_EXIT_PRIORITY and self.position:
-            return
-        today = now.date()
+    def warmup_candles(self, now=None):
+        today = (now or datetime.now(IST)).date()
         data = self.request_data("data", self.client.intraday_minute_data,
             self.future, "NSE_FNO", "FUTIDX", today.isoformat(),
             (today + timedelta(days=1)).isoformat(), interval=1,
         )
-        frame = completed_candles(data, now)
+        return completed_candles(data, now or datetime.now(IST))
+
+    def candles(self, now):
+        if PAPER_LIVE_EXIT_PRIORITY and self.position:
+            return
+        frame = self.warmup_candles(now)
         latest = frame.index[-1]
         if latest == self.last_candle:
             return
@@ -1662,6 +1666,56 @@ class PaperLive:
         self.last_candle = latest
         self.report["last_completed_candle"] = latest.isoformat()
         self.persist()
+
+
+def startup_history_warmup(bot, deadline, stopping):
+    first_candle = datetime.combine(datetime.now(IST).date(), START, tzinfo=IST) + timedelta(minutes=1)
+    while datetime.now(IST) < first_candle:
+        now = datetime.now(IST)
+        if stopping() or now >= deadline:
+            raise RuntimeError(f"{INDEX_SYMBOL} startup endpoint=/v2/charts/intraday stopped before first completed candle")
+        time.sleep(min(5, (first_candle - now).total_seconds(), (deadline - now).total_seconds()))
+    for attempt in range(1, 5):
+        if stopping() or datetime.now(IST) >= deadline:
+            raise RuntimeError(f"{INDEX_SYMBOL} startup endpoint=/v2/charts/intraday stopped before data became available")
+        try:
+            bot.warmup_candles()
+        except (DhanTransientDataError, CircuitOpenError, requests.RequestException,
+                IncompleteRead, ProtocolError, TimeoutError, Urllib3TimeoutError, ValueError) as error:
+            status = error.response.status_code if isinstance(error, requests.HTTPError) and error.response is not None else None
+            permanent_http = status is not None and status not in (408, 429) and not 500 <= status <= 599
+            print(
+                f"STARTUP_{'ABORT' if permanent_http or attempt == 4 else 'RETRY'} "
+                f"index={INDEX_SYMBOL} endpoint=/v2/charts/intraday "
+                f"attempt={attempt}/4 reason={type(error).__name__}: {redact_sensitive(error)}",
+                flush=True,
+            )
+            if permanent_http:
+                raise RuntimeError(
+                    f"{INDEX_SYMBOL} startup endpoint=/v2/charts/intraday "
+                    f"attempt={attempt}/4 HTTP {status}"
+                ) from error
+            if attempt == 4:
+                raise RuntimeError(
+                    f"{INDEX_SYMBOL} startup endpoint=/v2/charts/intraday "
+                    f"failed after 4 attempts ({type(error).__name__})"
+                ) from error
+            time.sleep(min(5 * 2 ** (attempt - 1), max(0, (deadline - datetime.now(IST)).total_seconds())))
+        except RuntimeError as error:
+            print(
+                f"STARTUP_ABORT index={INDEX_SYMBOL} endpoint=/v2/charts/intraday "
+                f"attempt={attempt}/4 reason={type(error).__name__}: {redact_sensitive(error)}",
+                flush=True,
+            )
+            raise
+        else:
+            if stopping() or datetime.now(IST) >= deadline:
+                raise RuntimeError(
+                    f"{INDEX_SYMBOL} startup endpoint=/v2/charts/intraday "
+                    "stopped before data became available"
+                )
+            print(f"STARTUP_READY index={INDEX_SYMBOL} endpoint=/v2/charts/intraday", flush=True)
+            return
 
 
 def main():
@@ -1740,7 +1794,8 @@ def main():
                 break
             except AutoLoginCooldownError:
                 raise SystemExit(f"{INDEX_SYMBOL} startup authentication cooldown: {AUTO_LOGIN_PAUSE_MESSAGE}") from None
-            except (TransientAuthError, requests.RequestException, IncompleteRead) as error:
+            except (TransientAuthError, requests.RequestException, IncompleteRead,
+                    ProtocolError, TimeoutError, Urllib3TimeoutError) as error:
                 if isinstance(error, requests.HTTPError) and error.response is not None:
                     status = error.response.status_code
                     if status not in (408, 429) and not 500 <= status <= 599:
@@ -1789,8 +1844,12 @@ def main():
         )
         next_candle_check = 0.0
         failed = False
-        print(f"Paper-only live-data session started; report: {report_path}", flush=True)
         try:
+            if bot.position:
+                print(f"STARTUP_WARMUP_SKIPPED index={INDEX_SYMBOL} reason=OPEN_POSITION", flush=True)
+            else:
+                startup_history_warmup(bot, deadline, lambda: stopping)
+            print(f"Paper-only live-data session started; report: {report_path}", flush=True)
             while not stopping and datetime.now(IST) < deadline:
                 try:
                     bot.maybe_exit()
