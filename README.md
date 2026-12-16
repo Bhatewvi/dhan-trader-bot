@@ -162,6 +162,9 @@ imported, no APIs are called, and no workers are started. Source artifacts and
 their `live_orders_enabled` flags are never modified. Timestamped Excel and
 Markdown files are created exclusively under
 `artifacts\reports` (already gitignored), or the requested output directory.
+Rejection counts cover only attributable artifact runner logs; workspace
+`logs\trading.log` and other logs are not scanned, so total rejection coverage
+is unverified even when a count is shown.
 
 Every batch invocation automatically builds the workbook from freshly scanned
 artifacts, without a separate conversion step or CSV intermediate. Existing
@@ -221,6 +224,12 @@ before collection, so report/full-suite validation does not load real credential
 PAPER LIVE DATA startup retries transient profile and instrument-master failures
 up to four times with bounded backoff. An interrupted or exhausted startup exits
 nonzero and logs the index, endpoint, attempt and error type without credentials.
+For flat sessions, historical warm-up waits until 09:16 IST for the first
+completed candle, then retries transient or invalid history up to four times.
+Readiness requires valid, fresh session bars before the session deadline; an
+in-flight request can still run until its HTTP timeout. Resumed open positions
+skip this warm-up so protective monitoring can begin. Quotes and option chains
+are fetched on demand; this runner does not initialize a WebSocket feed.
 
 Reports include **Loss Root-Cause & Optimization Diagnosis**: fee-consumed gross
 winners, fee/payoff breakeven, stop overshoot, same-index/same-strike re-entries,

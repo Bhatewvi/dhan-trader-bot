@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import requests
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 import dhan_rate_limiter as limiter
 
@@ -253,6 +253,7 @@ def response(status=200):
     requests.ConnectionError("simulated reset"), ProtocolError("simulated reset"),
     requests.exceptions.ChunkedEncodingError("simulated partial response"),
     IncompleteRead(b"partial"),
+    ReadTimeoutError(None, "/v2/marketfeed/quote", "simulated timeout"),
 ])
 def test_reset_replaces_sessions_and_recovers_with_two_retries(monkeypatch, clock, error):
     import auth
@@ -297,12 +298,16 @@ def test_transport_backoff_does_not_hold_shared_lock(monkeypatch, clock):
     ("PUT", "/orders/123", 1), ("DELETE", "/orders/123", 1),
     ("GET", "/RenewToken", 1),
 ])
-def test_retry_limit_and_no_ambiguous_order_or_login_replay(monkeypatch, clock, method, path, attempts):
+@pytest.mark.parametrize("error", [
+    ConnectionResetError(10054, "simulated reset"),
+    ReadTimeoutError(None, "/v2/test", "simulated timeout"),
+])
+def test_retry_limit_and_no_ambiguous_order_or_login_replay(monkeypatch, clock, method, path, attempts, error):
     sessions = []
 
     def factory():
         session = Mock()
-        session.request.side_effect = ConnectionResetError(10054, "simulated reset")
+        session.request.side_effect = error
         sessions.append(session)
         return session
 

@@ -233,6 +233,24 @@ def test_incomplete_rejection_record_does_not_hide_later_events_or_duplicate_cop
     assert log.read_bytes() == before
 
 
+@pytest.mark.parametrize("with_rejections", [False, True])
+def test_rejection_coverage_is_disclosed_in_markdown_and_workbook(tmp_path, with_rejections):
+    data = report.ReportData()
+    if with_rejections:
+        data.rejections[("NIFTY", "LTT_FUTURE")] = 22
+
+    markdown_path, excel_path = report.export_reports(data, tmp_path, "test")
+    warning = r"workspace logs\trading.log and other logs are not scanned"
+    assert warning in markdown_path.read_text(encoding="utf-8")
+    book = load_workbook(excel_path)
+    assert any(
+        warning in str(cell.value)
+        for row in book["Data Quality"].iter_rows()
+        for cell in row
+    )
+    book.close()
+
+
 @pytest.mark.parametrize(("clock", "expected"), [
     ("09:24:59", "OUTSIDE_WINDOWS"), ("09:25:00", "09:25-11:30"),
     ("11:30:00", "11:30-13:30"), ("13:30:00", "13:30-14:20"),

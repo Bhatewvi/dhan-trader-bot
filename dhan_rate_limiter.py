@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import requests
 from dhanhq import DhanContext
 from dhanhq.dhan_http import DhanHTTP
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import ProtocolError, TimeoutError as Urllib3TimeoutError
 
 if os.name == "nt":
     import msvcrt
@@ -249,7 +249,7 @@ class PacedSession:
             except (
                 requests.ConnectionError, requests.Timeout,
                 requests.exceptions.ChunkedEncodingError, ConnectionResetError, ProtocolError,
-                IncompleteRead,
+                IncompleteRead, TimeoutError, Urllib3TimeoutError,
             ):
                 self.close()
                 self.session = self._new_session()

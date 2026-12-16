@@ -885,6 +885,8 @@ def report_markdown(data: ReportData, period: str) -> str:
             for key in ("mfe_points", "mae_points", "entry_ema", "entry_rsi", "entry_futures_atr")
         ]),
         "## Recorded quote rejections",
+        "UNVERIFIED coverage: only attributable artifact runner logs are scanned; "
+        "workspace logs\\trading.log and other logs are not scanned. Counts are not total rejections.",
         markdown_table(["Index", "Reason", "Observed events including suppressed repeats"],
                        [[index, reason, count] for (index, reason), count in sorted(data.rejections.items())])
         if data.rejections else NOT_OBSERVED + " (no attributable rejection events in scanned artifact logs)",
