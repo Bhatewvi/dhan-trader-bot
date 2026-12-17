@@ -52,6 +52,7 @@ from config import (
     PAPER_LIVE_MAX_SPREAD_BPS,
     PAPER_LIVE_MAX_SPREAD_POINTS,
     PAPER_LIVE_LOSS_COOLDOWN_SECONDS,
+    PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS,
     PAPER_LIVE_EXIT_PRIORITY,
     PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST,
     PAPER_LIVE_ITM_STEPS,
@@ -498,7 +499,8 @@ class QuoteRejection(ValueError):
         self.context = context
 
 
-def quote_rejection_context(item, security_id, side, now, trade_time=None):
+def quote_rejection_context(item, security_id, side, now, trade_time=None,
+                            future_tolerance_seconds=0.0):
     def displayed_price(book_side):
         depth = item.get("depth")
         if not isinstance(depth, dict) or book_side not in depth:
@@ -538,8 +540,9 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
         "local_time_ist": now.astimezone(IST).isoformat(),
         "ltt_age_seconds": age,
         "future_delta_seconds": future_delta,
-        "min_ltt_age_seconds": 0,
+        "min_ltt_age_seconds": -future_tolerance_seconds,
         "max_ltt_age_seconds": MAX_QUOTE_AGE_SECONDS,
+        "exit_future_tolerance_seconds": future_tolerance_seconds,
         "bid": bid,
         "ask": ask,
         "spread_points": spread_points,
@@ -549,7 +552,8 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None):
     }
 
 
-def executable_quote(payload, security_id, quantity, now, side=None, details=None):
+def executable_quote(payload, security_id, quantity, now, side=None, details=None,
+                     *, protective_exit=False):
     if quantity <= 0:
         raise ValueError("Invalid option quantity")
     if side not in (None, "buy", "sell"):
@@ -571,11 +575,15 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
             quote_rejection_context(item, security_id, side, now),
         ) from None
     age = (now - trade_time).total_seconds()
-    if not 0 <= age <= MAX_QUOTE_AGE_SECONDS:
+    future_tolerance = PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS if protective_exit else 0.0
+    if not -future_tolerance <= age <= MAX_QUOTE_AGE_SECONDS:
         raise QuoteRejection(
             "LTT_FUTURE" if age < 0 else "LTT_STALE",
             "Option last-trade timestamp is stale or future-dated",
-            quote_rejection_context(item, security_id, side, now, trade_time),
+            quote_rejection_context(
+                item, security_id, side, now, trade_time,
+                future_tolerance_seconds=future_tolerance,
+            ),
         )
     try:
         buys = item["depth"]["buy"]
@@ -990,10 +998,14 @@ class PaperLive:
         )
         self._quote_rejection_logs[key] = (now, 0)
 
-    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None):
+    def quote(self, security_id, quantity, side, details=None, *, option_side=None, strike=None,
+              protective_exit=False):
         data = self.request_data("quote", self.client.quote_data, {"NSE_FNO": [int(security_id)]})
         try:
-            return executable_quote(data, security_id, quantity, datetime.now(IST), side, details)
+            return executable_quote(
+                data, security_id, quantity, datetime.now(IST), side, details,
+                protective_exit=protective_exit,
+            )
         except QuoteRejection as error:
             self.log_quote_rejection(error, option_side, strike)
             raise
@@ -1575,6 +1587,7 @@ class PaperLive:
         bid, _, trade_time = self.quote(
             position["security_id"], position["quantity"], "sell", quote_details,
             option_side=position.get("side"), strike=position.get("strike"),
+            protective_exit=True,
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
