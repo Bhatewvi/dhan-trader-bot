@@ -673,6 +673,19 @@ def test_ltt_rejections_include_observed_quote_context(kind, reason, age):
     assert "untrusted-value" not in json.dumps(error.context)
 
 
+def test_protective_exit_tolerates_bounded_future_ltt_skew(monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS", 2.0)
+    skewed = quote(NOW + timedelta(seconds=1))
+    assert executable_quote(skewed, "123", 60, NOW, "sell", protective_exit=True)[0] == 100
+    with pytest.raises(paper_live.QuoteRejection) as caught:
+        executable_quote(skewed, "123", 60, NOW, "sell")
+    assert caught.value.reason == "LTT_FUTURE"
+    with pytest.raises(paper_live.QuoteRejection) as caught:
+        executable_quote(quote(NOW + timedelta(seconds=3)), "123", 60, NOW, "sell",
+                         protective_exit=True)
+    assert caught.value.context["min_ltt_age_seconds"] == -2.0
+
+
 def test_spread_rejection_includes_ltt_age_and_spread_limit(monkeypatch):
     monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_SPREAD_BPS", 25)
     with pytest.raises(paper_live.QuoteRejection, match="spread") as caught:

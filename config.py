@@ -277,6 +277,11 @@ PAPER_LIVE_EXPIRY_ITM_STEPS = _paper_nonnegative(
     "PAPER_LIVE_EXPIRY_ITM_STEPS", integer=True
 )
 PAPER_LIVE_SKIP_EXPIRY_DAY = _env_bool("PAPER_LIVE_SKIP_EXPIRY_DAY", False)
+PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS = _paper_nonnegative(
+    "PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS"
+)
+if PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS > 2.0:
+    raise ValueError("PAPER_LIVE_EXIT_FUTURE_TOLERANCE_SECONDS must be <= 2")
 # Entry spread cap on expiry day (nearest listed expiry is today); 0 = use the normal cap.
 PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS = _paper_nonnegative("PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS")
 PAPER_LIVE_MAX_TRADES_PER_DAY = _paper_nonnegative("PAPER_LIVE_MAX_TRADES_PER_DAY", integer=True)
