@@ -1147,6 +1147,7 @@ class PaperLive:
         notices = self.__dict__.setdefault("_guard_notices", set())
         if key not in notices:
             notices.add(key)
+            logger.info("PAPER_GUARD_NOTICE %s", message)
             print(message, flush=True)
 
     def banknifty_trailing_enabled(self):
@@ -1324,6 +1325,11 @@ class PaperLive:
         if self.loss_limit_reached():
             return
         side = signal_side(indicators)
+        logger.info(
+            "PAPER_SIGNAL_EVAL side=%s previous_side=%s rsi=%.2f close=%.2f ema_9=%.2f vwap=%.2f",
+            side, signal_side(previous_indicators) if previous_indicators else None,
+            indicators["rsi"], indicators["close"], indicators["ema_9"], indicators["vwap"],
+        )
         if side is None:
             return
         if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT and not previous_bar_breakout_confirmed(
