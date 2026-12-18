@@ -19,6 +19,8 @@ from zoneinfo import ZoneInfo
 from candle_builder import CandleBuilder
 from config import get_dhan_context, preflight_live_auth, validate_live_mode
 from equity_config import DEFAULT_CONFIG, EquityConfig, SECURITY_SEGMENT, SYMBOLS
+from equity_costs import compute_equity_qty, estimate_intraday_charges, fee_guard
+from equity_pcr import PcrProvider, validate_stock_pcr
 from equity_feed_health import (
     TRANSIENT,
     FeedHealth,
@@ -353,6 +355,27 @@ class EquityExecution:
         return parsed
 
 
+def _dhan_client():
+    from dhanhq import dhanhq
+
+    return dhanhq(get_dhan_context())
+
+
+def _fetch_available_margin() -> Optional[float]:
+    response = _dhan_client().get_fund_limits()
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict):
+        return None
+    for key in ("availabelBalance", "availableBalance"):  # Dhan spells the first one this way
+        try:
+            value = float(data[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            return value
+    return None
+
+
 def validate_equity_isolation(
     state_directory: Path, index_roots: Optional[list[Path]] = None
 ) -> None:
@@ -385,6 +408,8 @@ class EquityWorker:
         state_store: EquityStateStore | None = None,
         queue_size: int | None = None,
         feed_gate: Callable[[], bool] | None = None,
+        pcr_provider: Callable[[str], object] | None = None,
+        margin_fn: Callable[[], Optional[float]] | None = None,
     ):
         if symbol not in SYMBOLS:
             raise ValueError(f"Unsupported equity symbol: {symbol}")
@@ -410,6 +435,10 @@ class EquityWorker:
         # Entries only; protective exits never consult the feed gate.
         self.feed_gate = feed_gate
         self.entries_blocked_by_feed = 0
+        # pcr_provider=None skips PCR evaluation (unit use); the bot always wires one.
+        self.pcr_provider = pcr_provider
+        self.margin_fn = margin_fn
+        self.skips: dict[str, int] = {}
 
     def offer_tick(self, tick: Tick) -> None:
         if tick.security_id != self.security_id:
@@ -505,15 +534,77 @@ class EquityWorker:
         signal = await asyncio.to_thread(self.strategy.evaluate, self.symbol, candles)
         if signal is None:
             return
-        quantity = self.config.quantity_for(self.symbol, tick.ask or tick.ltp)
-        if quantity < 1:
-            logger.warning(
-                "%s entry skipped: configured notional/risk limits allow no whole shares",
-                self.symbol,
+        price = tick.ask or tick.ltp
+        stop_price = price * (1 - self.config.stop_loss_pct)
+        target_price = price * (
+            1 + self.config.stop_loss_pct * self.config.target_multiple
+        )
+        pcr = None
+        if self.pcr_provider is not None:
+            allowed, reason, pcr = validate_stock_pcr(
+                "LONG", self.pcr_provider(self.symbol), self.config.pcr
+            )
+            if not allowed:
+                await self._skip(tick, reason, pcr, price=price)
+                return
+        margin = self.margin_fn() if self.margin_fn else self.config.paper_capital
+        quantity = compute_equity_qty(
+            price,
+            stop_price,
+            available_margin=margin,
+            risk_per_trade_inr=self.config.risk_per_trade_inr,
+            mis_leverage=self.config.leverage_for(self.symbol),
+            max_capital_pct=self.config.max_capital_pct,
+            min_qty=self.config.min_qty,
+        )
+        if quantity and self.config.mode == "PAPER" and self.config.max_paper_shares:
+            quantity = min(quantity, self.config.max_paper_shares)
+        elif quantity and self.config.mode == "LIVE":
+            quantity = min(quantity, self.config.quantity_for(self.symbol, price))
+        if quantity < self.config.min_qty:
+            reason = "MARGIN_UNAVAILABLE" if margin is None else "QTY_BELOW_MIN"
+            await self._skip(tick, reason, pcr, price=price, margin=margin)
+            return
+        guard = fee_guard(
+            price, target_price, quantity, self.config.max_charge_to_target_ratio
+        )
+        if not guard["ok"]:
+            await self._skip(
+                tick,
+                "FEE_GUARD",
+                pcr,
+                price=price,
+                quantity=quantity,
+                gross_target_pnl=round(guard["gross_target_pnl"], 2),
+                est_charges=round(guard["est_charges"], 2),
             )
             return
-        price = tick.ask or tick.ltp
-        await self._enter(quantity, price, now, tick)
+        await self._enter(
+            quantity,
+            price,
+            now,
+            tick,
+            entry_context={
+                "risk_per_share": abs(price - stop_price),
+                "est_charges": guard["est_charges"],
+                "net_target_pnl": guard["net_target_pnl"],
+                "pcr": pcr,
+            },
+        )
+
+    async def _skip(
+        self, tick: Tick, reason: str, pcr: Optional[float], **context
+    ) -> None:
+        self.skips[reason] = self.skips.get(reason, 0) + 1
+        logger.info(
+            "%s SKIP mode=%s side=LONG reason=%s pcr=%s %s",
+            self.symbol,
+            self.config.mode,
+            reason,
+            "NA" if pcr is None else f"{pcr:.2f}",
+            " ".join(f"{key}={value}" for key, value in context.items()),
+        )
+        await self._event("SKIP", tick, reason=reason)
 
     def _entries_allowed(self, now: datetime) -> bool:
         local_time = now.timetz().replace(tzinfo=None)
@@ -527,7 +618,12 @@ class EquityWorker:
         ).total_seconds() >= self.config.reentry_cooldown_seconds
 
     async def _enter(
-        self, quantity: int, price: float, now: datetime, tick: Tick
+        self,
+        quantity: int,
+        price: float,
+        now: datetime,
+        tick: Tick,
+        entry_context: dict | None = None,
     ) -> None:
         self.pending_order = True
         await self._persist()
@@ -556,13 +652,23 @@ class EquityWorker:
         self.pending_order = False
         await self._persist()
         await self._event("ENTRY", tick, quantity=quantity, fill=fill)
+        context = entry_context or {}
+        risk_per_share = context.get("risk_per_share", fill - self.position.stop_loss)
+        pcr = context.get("pcr")
         logger.info(
-            "%s PAPER/LIVE entry quantity=%s fill=%.2f stop=%.2f target=%.2f",
+            "%s ENTRY mode=%s quantity=%s fill=%.2f stop=%.2f target=%.2f "
+            "risk_per_share=%.2f risk_inr=%.2f est_charges=%s net_target_pnl=%s pcr=%s",
             self.symbol,
+            self.config.mode,
             quantity,
             fill,
             self.position.stop_loss,
             self.position.target,
+            risk_per_share,
+            risk_per_share * quantity,
+            "NA" if "est_charges" not in context else f"{context['est_charges']:.2f}",
+            "NA" if "net_target_pnl" not in context else f"{context['net_target_pnl']:.2f}",
+            "NA" if pcr is None else f"{pcr:.2f}",
         )
 
     async def _manage_position(self, tick: Tick, now: datetime) -> None:
@@ -611,18 +717,39 @@ class EquityWorker:
             await self._persist()
             await self._event("EXIT_UNRESOLVED", tick, reason=reason)
             raise
-        pnl = round((fill - position.entry_price) * position.quantity, 2)
+        gross_pnl = round((fill - position.entry_price) * position.quantity, 2)
+        charges = round(
+            estimate_intraday_charges(
+                position.entry_price, fill, position.quantity
+            )["total_charges"],
+            2,
+        )
+        pnl = round(gross_pnl - charges, 2)
         self.position = None
         self.pending_order = False
         self.last_exit_time = now
         await self._persist()
-        await self._event("EXIT", tick, reason=reason, fill=fill, pnl=pnl)
+        await self._event(
+            "EXIT",
+            tick,
+            reason=reason,
+            fill=fill,
+            pnl=gross_pnl,
+            gross_pnl=gross_pnl,
+            charges=charges,
+            net_pnl=pnl,
+        )
         logger.info(
-            "%s PAPER/LIVE exit reason=%s quantity=%s fill=%.2f pnl=%.2f",
+            "%s EXIT mode=%s reason=%s quantity=%s entry=%.2f fill=%.2f "
+            "gross_pnl=%.2f charges=%.2f net_pnl=%.2f",
             self.symbol,
+            self.config.mode,
             reason,
             position.quantity,
+            position.entry_price,
             fill,
+            gross_pnl,
+            charges,
             pnl,
         )
 
@@ -930,6 +1057,11 @@ class EquityBot:
             )
         if getattr(self.feed_source, "health", False) is None:
             self.feed_source.health = self.feed_health
+        pcr_provider = PcrProvider(self.security_ids, _dhan_client)
+        self.pcr_provider = pcr_provider
+        self.available_margin: Optional[float] = (
+            self.config.paper_capital if self.config.mode == "PAPER" else None
+        )
         for symbol in SYMBOLS:
             worker = EquityWorker(
                 symbol,
@@ -938,6 +1070,8 @@ class EquityBot:
                 self.executor,
                 clock_fn=self.clock_fn,
                 feed_gate=self.feed_health.entries_allowed,
+                pcr_provider=pcr_provider.get if self.config.pcr.enabled else None,
+                margin_fn=lambda: self.available_margin,
             )
             await worker.restore()
             self.workers[symbol] = worker
@@ -998,6 +1132,14 @@ class EquityBot:
             )
         )
         squareoff = asyncio.create_task(self._square_off_at_cutoff())
+        refreshers = []
+        if self.config.feed_mode == "LIVE":
+            if self.config.pcr.enabled:
+                refreshers.append(asyncio.create_task(self._refresh_pcr()))
+            if self.config.mode == "LIVE":
+                refreshers.append(asyncio.create_task(self._refresh_margin()))
+        elif self.config.pcr.enabled:
+            logger.warning("MOCK feed has no option chain; PCR will skip entries (PCR_NO_DATA)")
         stop_waiter = asyncio.create_task(self._wait_stopping())
         try:
             done, _ = await asyncio.wait(
@@ -1010,13 +1152,33 @@ class EquityBot:
                 raise RuntimeError("Equity feed task returned unexpectedly")
         finally:
             self.stopping.set()
-            self._cancel_tasks([*dispatchers, squareoff, *self._tasks])
+            self._cancel_tasks([*dispatchers, squareoff, *refreshers, *self._tasks])
             if not feed.done():
                 self._notify_feed_stop()
             if not stop_waiter.done():
                 stop_waiter.cancel()
             await asyncio.gather(feed, return_exceptions=True)
             await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _refresh_pcr(self) -> None:
+        # One slow, paced fetch per interval on a private thread; failures only skip entries.
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="equity-pcr")
+        loop = asyncio.get_running_loop()
+        try:
+            while not self.stopping.is_set():
+                await loop.run_in_executor(executor, self.pcr_provider.refresh)
+                await asyncio.sleep(self.config.pcr.refresh_seconds)
+        finally:
+            executor.shutdown(wait=False)
+
+    async def _refresh_margin(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                self.available_margin = await asyncio.to_thread(_fetch_available_margin)
+            except Exception as error:
+                self.available_margin = None
+                logger.warning("Funds fetch failed (%s); LIVE entries will skip", type(error).__name__)
+            await asyncio.sleep(60)
 
     async def _wait_stopping(self) -> None:
         # Polling avoids parking a default-executor thread on a blocking wait.

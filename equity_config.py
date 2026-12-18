@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import time
 from pathlib import Path
 
+from equity_pcr import PcrConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 SYMBOLS = ("BHARTIARTL", "RELIANCE")
@@ -55,7 +56,23 @@ class EquityConfig:
     mode: str = os.getenv("EQUITY_TRADING_MODE", "PAPER").strip().upper()
     feed_mode: str = os.getenv("EQUITY_FEED_MODE", "LIVE").strip().upper()
     timeframe_seconds: int = _nonnegative_int("EQUITY_CANDLE_SECONDS", "60")
-    max_paper_shares: int = _nonnegative_int("EQUITY_PAPER_MAX_SHARES", "1")
+    # 0 means no fixed share cap; sizing then comes from risk and margin.
+    max_paper_shares: int = _nonnegative_int("EQUITY_PAPER_MAX_SHARES", "0")
+    risk_per_trade_inr: float = _positive_float("EQUITY_RISK_PER_TRADE_INR", "500")
+    paper_capital: float = _positive_float("EQUITY_PAPER_CAPITAL", "200000")
+    mis_leverage: float = _positive_float("EQUITY_MIS_LEVERAGE", "5")
+    mis_leverage_by_symbol: dict[str, float] | None = None
+    max_capital_pct: float = _positive_float("EQUITY_MAX_CAPITAL_PCT", "0.80")
+    min_qty: int = _nonnegative_int("EQUITY_MIN_QTY", "1")
+    max_charge_to_target_ratio: float = _positive_float(
+        "EQUITY_MAX_CHARGE_TO_TARGET_RATIO", "0.20"
+    )
+    pcr: PcrConfig = PcrConfig(
+        enabled=os.getenv("EQUITY_PCR_ENABLED", "true").strip().lower()
+        in {"1", "true", "yes", "on"},
+        max_chain_age_seconds=_positive_float("EQUITY_PCR_MAX_AGE_SECONDS", "900"),
+        min_total_oi=_nonnegative_int("EQUITY_PCR_MIN_TOTAL_OI", "50000"),
+    )
     rsi_entry_threshold: float = _positive_float(
         "EQUITY_RSI_ENTRY_THRESHOLD", "60"
     )
@@ -87,8 +104,10 @@ class EquityConfig:
             raise ValueError("EQUITY_FEED_MODE must be LIVE or MOCK")
         if self.timeframe_seconds < 1:
             raise ValueError("EQUITY_CANDLE_SECONDS must be at least one")
-        if self.max_paper_shares < 1:
-            raise ValueError("EQUITY_PAPER_MAX_SHARES must be at least one")
+        if not 0 < self.max_capital_pct <= 1:
+            raise ValueError("EQUITY_MAX_CAPITAL_PCT must be in (0, 1]")
+        if self.min_qty < 1:
+            raise ValueError("EQUITY_MIN_QTY must be at least one")
         if self.rsi_entry_threshold > 100:
             raise ValueError("EQUITY_RSI_ENTRY_THRESHOLD must not exceed 100")
         if self.stop_loss_pct >= 1 or self.trailing_pct >= 1:
@@ -111,7 +130,19 @@ class EquityConfig:
             risk_limits[symbol] = _optional_positive_float(
                 f"EQUITY_MAX_RISK_{symbol}"
             )
-        return cls(capital_limits=capital_limits, risk_limits=risk_limits)
+        leverage = {}
+        for symbol in SYMBOLS:
+            value = _optional_positive_float(f"EQUITY_MIS_LEVERAGE_{symbol}")
+            if value is not None:
+                leverage[symbol] = value
+        return cls(
+            capital_limits=capital_limits,
+            risk_limits=risk_limits,
+            mis_leverage_by_symbol=leverage,
+        )
+
+    def leverage_for(self, symbol: str) -> float:
+        return (self.mis_leverage_by_symbol or {}).get(symbol, self.mis_leverage)
 
     def validate_live(self) -> None:
         if self.mode != "LIVE":
@@ -135,7 +166,7 @@ class EquityConfig:
         capital = limits.get(symbol)
         risk = risks.get(symbol)
         quantity_limits = []
-        if self.mode == "PAPER":
+        if self.mode == "PAPER" and self.max_paper_shares > 0:
             quantity_limits.append(self.max_paper_shares)
         if capital is not None:
             quantity_limits.append(math.floor(capital / price))
