@@ -256,6 +256,11 @@ Paper entries and exits record the broker-listed contract's DTE, expiry-day flag
 weekday, and observed entry indicators. Missing historical expiry context is
 `NOT_OBSERVED`. Each index process has a transient-data circuit breaker; while
 open it skips non-protective data requests, but protective option quotes remain eligible.
+After three exhausted transport cycles it opens for 15 seconds, doubling to a
+60-second cap with jitter on failed recovery probes. A half-open probe replaces
+the HTTP session. A successful option quote does not reset the data circuit.
+Protective quotes still share account-wide REST pacing and can wait for an
+in-flight request; the circuit does not guarantee non-blocking exits.
 The workbook's Setup Breakdown groups recorded entry setups per index and reports
 gross win rate, estimated net averages/expectancy/cost/drawdown, spread, stop-loss
 frequency and `(L + C) / (W + L)` cost-adjusted breakeven. Estimated fees are not

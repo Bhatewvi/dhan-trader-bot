@@ -228,6 +228,10 @@ class PacedSession:
     def close(self):
         self.session.close()
 
+    def reset(self):
+        self.close()
+        self.session = self._new_session()
+
     def request(self, method, url, **kwargs):
         kwargs.setdefault("allow_redirects", False)
         bucket = endpoint_bucket(url)
