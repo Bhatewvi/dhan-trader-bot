@@ -2811,7 +2811,7 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 def test_batch_option_six_launches_paper_live_and_preserves_exit_code(tmp_path):
-    source = Path(__file__).parents[1] / "run_trader_BANknifty.bat"
+    source = Path(__file__).parents[1] / "run_trader_BANknifty_legacy.bat"
     shutil.copyfile(source, tmp_path / "run_trader.bat")
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
@@ -2857,7 +2857,10 @@ def test_status_batch_detects_only_its_workspace_runner(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 @pytest.mark.parametrize(("confirmation", "expected"), [("RESTART", True), ("no", False)])
 def test_batch_restart_requires_confirmation(tmp_path, confirmation, expected):
-    shutil.copyfile(Path(__file__).parents[1] / "run_trader_BANknifty.bat", tmp_path / "run_trader.bat")
+    shutil.copyfile(
+        Path(__file__).parents[1] / "run_trader_BANknifty_legacy.bat",
+        tmp_path / "run_trader.bat",
+    )
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 7\r\n", encoding="ascii"
     )

@@ -183,7 +183,8 @@ def test_guard_states_reflect_fail_closed_defaults():
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch launcher")
 def test_batch_option_eight_runs_readiness_check(tmp_path):
     shutil.copyfile(
-        Path(__file__).parents[1] / "run_trader_BANknifty.bat", tmp_path / "run_trader.bat"
+        Path(__file__).parents[1] / "run_trader_BANknifty_legacy.bat",
+        tmp_path / "run_trader.bat",
     )
     (tmp_path / "py.cmd").write_text(
         "@echo off\r\necho ARGS: %*\r\nexit /b 0\r\n", encoding="ascii"
@@ -204,7 +205,8 @@ def test_batch_option_eight_runs_readiness_check(tmp_path):
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_batch_option_nine_runs_multi_index_validation(tmp_path, exit_code):
     shutil.copyfile(
-        Path(__file__).parents[1] / "run_trader_BANknifty.bat", tmp_path / "run_trader.bat"
+        Path(__file__).parents[1] / "run_trader_BANknifty_legacy.bat",
+        tmp_path / "run_trader.bat",
     )
     (tmp_path / "py.cmd").write_text(
         f"@echo off\r\necho ARGS: %*\r\nexit /b {exit_code}\r\n", encoding="ascii"

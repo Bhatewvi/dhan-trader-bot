@@ -1,6 +1,69 @@
-# 🏦 BANKNIFTY Scalping Bot
+# DhanHQ v2 Trading Workspace
 
-A scalping bot configured by default for BANKNIFTY options using the [DhanHQ v2 API](https://docs.dhanhq.co/api/v2/). Built with Python's async/await architecture for event-driven trading.
+The active runner is now the async NSE cash-equity trader for **BHARTIARTL**
+and **RELIANCE** using the [DhanHQ v2 API](https://docs.dhanhq.co/api/v2/).
+Historical index/option modules remain in this workspace as isolated legacy
+research; the default launcher no longer starts them.
+
+## Active BHARTIARTL / RELIANCE cash-equity runner
+
+Start with `run_equity_trader.bat`, or run `py -3.13 equity_trader.py`.
+The default is PAPER execution with the DhanHQ v2 live feed. `--mock-feed` is
+for synthetic-feed smoke checks only; it does not place broker orders.
+`--check` validates configuration without connecting to Dhan. The runner
+subscribes only to the NSE cash-equity instruments resolved for BHARTIARTL and
+RELIANCE and sends live order requests only with `--live` plus every existing
+fail-closed LIVE guard.
+
+Each symbol owns a separate asyncio worker, bounded tick queue, candle builder,
+strategy, position, and persisted state. Dhan SDK blocking feed/order calls and
+atomic state writes are kept off the event loop. Overflow drops that symbol's
+oldest queued tick; other symbols retain their own queue. Signals are long-only
+cash entries on EMA/RSI momentum; VWAP is computed when verified volume permits
+but is not an entry prerequisite. Equity market hours default to 09:15-15:20 IST,
+entries stop at the separately configurable 15:00 cutoff, and square-off is
+attempted at the configurable 15:20 time using only a fresh observed quote.
+There are no options expiry, weekly cutoff, strike, or midday-break rules.
+
+New settings are listed in `.env.example`. Live entry requires both
+`EQUITY_MAX_NOTIONAL_<SYMBOL>` and `EQUITY_MAX_RISK_<SYMBOL>` for each symbol;
+these intentionally have no default INR amounts. Share quantity is the minimum
+of notional budget divided by quote price and per-trade risk divided by
+configured stop risk. PAPER is capped at `EQUITY_PAPER_MAX_SHARES` (default 1).
+The configurable percentage stop currently defaults to 0.5%, target is 2x that
+distance, trailing is disabled, and re-entry cooldown defaults to 60 seconds;
+review these values before any session. An unresolved LIVE order or persisted
+LIVE position blocks restart pending operator/broker reconciliation.
+
+State and event reports are written under `artifacts/equities/`:
+`bhartiartl_state.json`, `reliance_state.json`, and matching `*_events.jsonl`.
+Application logs use `LOG_FILE` (default `logs/trading.log`). These paths are
+workspace-relative unless configured otherwise.
+
+Pre-market checks:
+
+1. Synchronize Windows time and ensure a current Dhan access token is available;
+   never print or paste the token. The PAPER live-feed startup below is the
+   target-specific token and WebSocket check.
+2. Confirm `.env` has `EQUITY_TRADING_MODE=PAPER`,
+   `EQUITY_FEED_MODE=LIVE`, and the intended equity hours/stop settings.
+3. Run `py -3.13 equity_trader.py --check`, then start PAPER from
+   `run_equity_trader.bat`; confirm both security IDs resolve and the log reports
+   a connected DhanHQ v2 feed for the two NSE cash equities.
+4. Confirm no stale/pending position state exists under
+   `artifacts/equities/`. Do not select LIVE unless both per-symbol INR limits
+   are explicitly set and all pre-existing LIVE guards are validated.
+
+The legacy BANKNIFTY options launcher is archived as
+`run_trader_BANknifty_legacy.bat`. `run_trader_BANknifty.bat` now forwards to
+the cash-equity launcher. Directly invoking `main.py` or `paper_live.py` still
+uses legacy options code; do not use those entry points for the equity session.
+
+## Legacy options research (not the active runner)
+
+The sections below document pre-existing options research and reporting tools.
+Their option-chain/expiry assumptions remain intentionally outside the active
+cash-equity runner and have not been migrated or removed.
 
 ## Isolated 5-minute Bollinger PAPER research
 
