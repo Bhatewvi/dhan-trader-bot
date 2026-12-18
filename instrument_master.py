@@ -63,6 +63,33 @@ def resolve_index_security_id(master, symbol):
     return security_id
 
 
+def resolve_equity_security_id(master, symbol):
+    """Resolve one NSE-listed cash-equity security ID from the scrip master."""
+    symbol = str(symbol).strip().upper()
+    if not symbol:
+        raise ValueError("Equity symbol cannot be empty")
+
+    exchanges = _column(master, "SEM_EXM_EXCH_ID").str.upper()
+    segments = _column(master, "SEM_SEGMENT").str.upper()
+    instruments = _column(master, "SEM_INSTRUMENT_NAME").str.upper()
+    symbols = _column(master, "SEM_TRADING_SYMBOL").str.upper()
+    rows = master[
+        exchanges.eq("NSE")
+        & segments.isin({"E", "NSE_EQ"})
+        & instruments.isin({"EQUITY", "EQ", "STOCK"})
+        & symbols.eq(symbol)
+    ]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"NSE cash equity {symbol} is missing or ambiguous in instrument master"
+        )
+
+    security_id = _column(rows, "SEM_SMST_SECURITY_ID").iloc[0]
+    if not security_id or security_id.lower() == "nan":
+        raise RuntimeError(f"NSE cash equity {symbol} has no security ID")
+    return security_id
+
+
 def option_contract_metadata(
     master, security_id, symbol, expiry=None, strike=None, option_type=None
 ):
