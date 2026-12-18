@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 from dhanhq import DhanContext, dhanhq
 from dhan_rate_limiter import PacedDhanHTTP
+from transport_breaker import TransportBreaker
 from urllib3.exceptions import ProtocolError, TimeoutError as Urllib3TimeoutError
 
 from auth import (
@@ -56,6 +57,14 @@ from config import (
     PAPER_LIVE_EXIT_PRIORITY,
     PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST,
     PAPER_LIVE_ITM_STEPS,
+    PAPER_LIVE_MIN_BALANCE_ALL_INDEXES,
+    PAPER_LIVE_MIN_TREND_SEPARATION_BPS,
+    PAPER_LIVE_TP1_ENABLED,
+    PAPER_LIVE_TP1_POINTS,
+    PAPER_LIVE_TP1_BOOK_PERCENT,
+    PAPER_LIVE_BREAKEVEN_BUFFER_POINTS,
+    PAPER_LIVE_RUNNER_TRAIL_POINTS,
+    PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET,
     PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_REQUIRE_TREND_ALIGNMENT,
@@ -87,7 +96,6 @@ from instrument_master import (
     resolve_index_security_id,
 )
 from utils import (
-    CircuitBreaker,
     CircuitOpenError,
     logger,
     option_expiry_context,
@@ -397,6 +405,19 @@ class PaperMarketDataHTTP(PacedDhanHTTP):
         result = super()._parse_response(response)
         result["http_status"] = response.status_code
         return result
+
+
+def trend_separation_bps(indicators):
+    """Distance between futures EMA9 and session VWAP in bps; small values mean chop."""
+    vwap = float(indicators["vwap"])
+    return abs(float(indicators["ema_9"]) - vwap) / vwap * 10_000 if vwap > 0 else 0.0
+
+
+def balance_allows_index(index_symbol, balance, minimum):
+    """Below the minimum balance only NIFTY may trade; unknown balance fails closed."""
+    if not minimum or re.sub(r"[^A-Z0-9]", "", str(index_symbol).upper()) == "NIFTY":
+        return True
+    return balance is not None and balance >= minimum
 
 
 def response_data(response):
@@ -783,7 +804,7 @@ class PaperLive:
     def __init__(self, client, master, future, report_path, resume_report=None,
                  entry_deadline=None, index_security_id=None):
         self.client = client
-        self._api_circuit_breaker = CircuitBreaker()
+        self._api_circuit_breaker = TransportBreaker()
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._data_auth_rejected = False
@@ -842,18 +863,22 @@ class PaperLive:
             complete = all(key in self.position for key in (
                 "quantity", "lot_size", "entry_time", "entry_price"
             ))
-            tranches = ([{
-                "leg_index": 0,
-                "entry_price": self.position["entry_price"],
-                "qty": self.position["quantity"],
-                "lot_size": self.position["lot_size"],
-                "entry_ts": self.position["entry_time"],
-                "order_id": "PAPER_NOT_OBSERVED",
-                "state": "BASE_OPEN",
-                "scale_in_slippage": "NOT_OBSERVED",
-            }] if complete else self.position.get("tranches"))
-            if tranches is not None and (not isinstance(tranches, list) or not tranches):
+            tranches = self.position.get("tranches")
+            if "tranches" in self.position and (
+                not isinstance(tranches, list) or not tranches
+            ):
                 raise ValueError("Invalid saved paper tranche state")
+            if tranches is None and complete:
+                tranches = [{
+                    "leg_index": 0,
+                    "entry_price": self.position["entry_price"],
+                    "qty": self.position["quantity"],
+                    "lot_size": self.position["lot_size"],
+                    "entry_ts": self.position["entry_time"],
+                    "order_id": "PAPER_NOT_OBSERVED",
+                    "state": "BASE_OPEN",
+                    "scale_in_slippage": "NOT_OBSERVED",
+                }]
             if complete:
                 self.position["tranches"] = tranches
                 self.position.setdefault("state", "SCALED_OPEN" if len(tranches) > 1 else "BASE_OPEN")
@@ -909,6 +934,14 @@ class PaperLive:
             raise CircuitOpenError(
                 f"{INDEX_SYMBOL} data circuit OPEN; retry in {retry_after:.1f}s"
             )
+        if kind != "quote" and self._api_circuit_breaker.state == "HALF_OPEN":
+            reset_complete = False
+            try:
+                self.client.dhan_http.session.reset()
+                reset_complete = True
+            finally:
+                if not reset_complete:
+                    self._api_circuit_breaker.record_failure()
         attempt = 0
         auth_recovered = False
         if self._data_auth_rejected or token_rejected(self.client.dhan_http.access_token):
@@ -930,7 +963,8 @@ class PaperLive:
                 self._request_times[key] = now
             try:
                 result = response_data(method(*args, **kwargs))
-                self._api_circuit_breaker.record_success()
+                if kind != "quote":
+                    self._api_circuit_breaker.record_success()
                 return result
             except DhanDataAuthError as error:
                 self._data_auth_rejected = True
@@ -943,15 +977,29 @@ class PaperLive:
                 except AuthError as recovery_error:
                     self.pause_data_auth(recovery_error)
             except DhanTransientDataError as error:
-                if attempt == 2:
+                if kind != "quote" and str(error) == "Dhan transport unavailable after 3 attempts":
                     self._api_circuit_breaker.record_failure()
+                    raise type(error)(f"{kind} request: {error}") from error
+                if attempt == 2:
+                    if kind != "quote":
+                        self._api_circuit_breaker.record_failure()
                     raise type(error)(f"{kind} request: {error}") from error
                 delay = 2 ** (attempt + 1)
                 print(f"{kind} request: {error}; retrying in {delay} seconds", flush=True)
                 time.sleep(delay)
                 attempt += 1
+            except (requests.RequestException, IncompleteRead, ProtocolError,
+                    ConnectionResetError, TimeoutError, Urllib3TimeoutError):
+                if kind != "quote":
+                    self._api_circuit_breaker.record_failure()
+                raise
+            except (ValueError, KeyError, TypeError):
+                if kind != "quote":
+                    self._api_circuit_breaker.record_non_transient_failure()
+                raise
             except RuntimeError as error:
-                self._api_circuit_breaker.record_non_transient_failure()
+                if kind != "quote":
+                    self._api_circuit_breaker.record_non_transient_failure()
                 raise RuntimeError(f"{kind} request: {error}") from error
 
     def recover_data_auth(self):
@@ -1158,6 +1206,32 @@ class PaperLive:
         if event is not None:
             self.log_step_trail(position, event, bid, now)
 
+    def balance_blocks_entry(self):
+        if balance_allows_index(INDEX_SYMBOL, 0, PAPER_LIVE_MIN_BALANCE_ALL_INDEXES):
+            return False
+        now = time.monotonic()
+        checked_at = getattr(self, "_balance_checked_at", float("-inf"))
+        if now - checked_at >= 300:
+            self._balance_checked_at = now
+            try:
+                funds = self.request_data("data", self.client.get_fund_limits)
+                raw = funds.get("availabelBalance", funds.get("availableBalance"))
+                self._balance = None if isinstance(raw, bool) else float(raw)
+                if self._balance is not None and not math.isfinite(self._balance):
+                    self._balance = None
+            except (RuntimeError, ValueError, TypeError, KeyError, requests.RequestException):
+                self._balance = None
+        balance = getattr(self, "_balance", None)
+        if balance_allows_index(INDEX_SYMBOL, balance, PAPER_LIVE_MIN_BALANCE_ALL_INDEXES):
+            return False
+        self.entry_skip_notice(
+            ("balance_guard", datetime.now(IST).date()),
+            "PAPER_ENTRY_SKIPPED reason=BALANCE_BELOW_MIN_NIFTY_ONLY "
+            f"index_symbol={INDEX_SYMBOL} balance={balance} "
+            f"minimum={PAPER_LIVE_MIN_BALANCE_ALL_INDEXES}",
+        )
+        return True
+
     def loss_limit_reached(self):
         if not PAPER_LIVE_MAX_CONSECUTIVE_LOSSES:
             return False
@@ -1248,6 +1322,8 @@ class PaperLive:
         if not self.entry_window_open(entry_check_now):
             self.entry_pause_notice(entry_check_now)
             return
+        if self.balance_blocks_entry():
+            return
         if self.loss_cooldown_blocks_entry(entry_check_now):
             return
         if self.loss_limit_reached():
@@ -1263,6 +1339,16 @@ class PaperLive:
             indicators["rsi"], indicators["close"], indicators["ema_9"], indicators["vwap"],
         )
         if side is None:
+            return
+        if PAPER_LIVE_MIN_TREND_SEPARATION_BPS and (
+            trend_separation_bps(indicators) < PAPER_LIVE_MIN_TREND_SEPARATION_BPS
+        ):
+            self.entry_skip_notice(
+                ("chop_filter", side, entry_check_now.isoformat()),
+                "PAPER_ENTRY_SKIPPED reason=CHOP_EMA_VWAP_TOO_CLOSE "
+                f"side={side.upper()} separation_bps={trend_separation_bps(indicators):.2f} "
+                f"minimum={PAPER_LIVE_MIN_TREND_SEPARATION_BPS}",
+            )
             return
         if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT and not previous_bar_breakout_confirmed(
             side, indicators, previous_candle
@@ -1484,7 +1570,7 @@ class PaperLive:
         if PAPER_LIVE_EXIT_PRIORITY or not PAPER_LIVE_PYRAMID_ENABLED or not self.position:
             return
         position = self.position
-        if position.get("state") == "EXIT_PENDING" or position.get("_pyramid_lock"):
+        if position.get("tp1_done") or position.get("state") == "EXIT_PENDING" or position.get("_pyramid_lock"):
             return
         now = datetime.now(IST)
         if self.weekly_entry_cutoff_blocks_entry(now):
@@ -1584,6 +1670,68 @@ class PaperLive:
         finally:
             position["_pyramid_lock"] = False
 
+    def manage_partial_profit(self, position, bid, now, quote_details, trade_time):
+        """TP1 partial booking, breakeven shift and runner trail; returns an exit reason or None."""
+        if not PAPER_LIVE_TP1_ENABLED:
+            return None
+        entry = float(position["entry_price"])
+        breakeven = entry + PAPER_LIVE_BREAKEVEN_BUFFER_POINTS
+        if not position.get("tp1_done"):
+            if bid < entry + PAPER_LIVE_TP1_POINTS:
+                return None
+            quantity = int(position["quantity"])
+            lot = int(position.get("lot_size") or 0)
+            lots = quantity // lot if lot > 0 and quantity % lot == 0 else 0
+            # Whole lots only; at least one lot always stays open (1-lot trades skip the partial).
+            book_lots = (
+                min(lots - 1, max(1, int(lots * PAPER_LIVE_TP1_BOOK_PERCENT // 100)))
+                if lots >= 2 else 0
+            )
+            book_quantity = book_lots * lot
+            if book_quantity:
+                pnl = round((bid - entry) * book_quantity, 2)
+                partial = {
+                    **{k: v for k, v in position.items() if not k.startswith("_")},
+                    "tranches": list(position.get("tranches", [])),
+                    "state": "CLOSED", "quantity": book_quantity, "partial": True,
+                    "exit_time": now.isoformat(), "exit_price": bid,
+                    "exit_last_trade_time": trade_time.isoformat(),
+                    "exit_reason": "TP1_PARTIAL", "exit_quote": dict(quote_details),
+                    "gross_pnl": pnl, "net_pnl": None,
+                }
+                self.report["closed_trades"].append(partial)
+                self.report["realized_gross_pnl"] = round(
+                    self.report["realized_gross_pnl"] + pnl, 2
+                )
+                position["initial_quantity"] = position.get("initial_quantity", quantity)
+                position["quantity"] = quantity - book_quantity
+                position["partial_realized_pnl"] = round(
+                    position.get("partial_realized_pnl", 0.0) + pnl, 2
+                )
+            position["tp1_done"] = True
+            position["tp1_time"] = now.isoformat()
+            position["runner_peak"] = bid
+            position["runner_stop"] = breakeven
+            logger.info(
+                "PAPER_TP1 %s",
+                json.dumps({
+                    "security_id": position["security_id"], "bid": bid,
+                    "booked_quantity": book_quantity,
+                    "remaining_quantity": position["quantity"],
+                    "breakeven_stop": breakeven,
+                }, separators=(",", ":"), allow_nan=False),
+            )
+            self.persist()
+            return None
+        peak = max(float(position.get("runner_peak", bid)), bid)
+        stop = max(float(position.get("runner_stop", breakeven)), peak - PAPER_LIVE_RUNNER_TRAIL_POINTS)
+        if peak != position.get("runner_peak") or stop != position.get("runner_stop"):
+            position["runner_peak"], position["runner_stop"] = peak, stop
+            self.persist()
+        if bid <= stop:
+            return "TRAILING_STOP" if stop > breakeven + 1e-9 else "BREAKEVEN_STOP"
+        return None
+
     def maybe_exit(self, force_reason=None):
         if not self.position:
             return
@@ -1607,7 +1755,12 @@ class PaperLive:
         initial_stop = position.get("initial_stop_loss", position["stop_loss"])
         if not reason and bid <= initial_stop:
             reason = "STOP_LOSS"
-        if not reason and bid >= position["target"]:
+        if not reason:
+            reason = self.manage_partial_profit(
+                position, bid, now, quote_details, trade_time
+            )
+        if (not reason and bid >= position["target"]
+                and not (position.get("tp1_done") and PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET)):
             reason = "TARGET"
         if not reason and held >= timedelta(minutes=MAX_POSITION_HOLD_MINUTES):
             if not (

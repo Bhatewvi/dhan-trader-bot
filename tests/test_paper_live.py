@@ -862,7 +862,7 @@ def test_open_data_circuit_does_not_block_option_quote(tmp_path):
     bot.request_data("quote", method)
 
     method.assert_called_once()
-    assert bot._api_circuit_breaker.state == "CLOSED"
+    assert bot._api_circuit_breaker.state == "OPEN"
 
 
 @pytest.fixture
@@ -2146,6 +2146,37 @@ def test_disabling_trail_preserves_an_already_armed_floor(tmp_path, monkeypatch)
     bot.client.place_order.assert_not_called()
 
 
+@pytest.mark.parametrize("invalid", [None, [], {}])
+def test_resume_rejects_invalid_saved_tranches(tmp_path, invalid):
+    report_path = tmp_path / "report.json"
+    original = PaperLive(Mock(), pd.DataFrame(), "2", report_path)
+    original.report["open_position"] = {
+        "security_id": "123", "entry_price": 105, "entry_time": NOW.isoformat(),
+        "quantity": 50, "lot_size": 25, "tranches": invalid,
+    }
+    with pytest.raises(ValueError, match="Invalid saved paper tranche state"):
+        PaperLive(Mock(), pd.DataFrame(), "2", report_path, original.report)
+
+
+def test_resume_preserves_saved_tranches(tmp_path):
+    report_path = tmp_path / "report.json"
+    original = PaperLive(Mock(), pd.DataFrame(), "2", report_path)
+    tranches = [
+        {"leg_index": 0, "entry_price": 100, "qty": 25},
+        {"leg_index": 1, "entry_price": 110, "qty": 25},
+    ]
+    original.position = {
+        "security_id": "123", "entry_price": 105, "entry_time": NOW.isoformat(),
+        "quantity": 50, "lot_size": 25, "state": "SCALED_OPEN",
+        "tranches": tranches,
+    }
+    original.persist()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    resumed = PaperLive(Mock(), pd.DataFrame(), "2", report_path, report)
+    assert resumed.position["tranches"] == tranches
+    assert resumed.position["state"] == "SCALED_OPEN"
+
+
 def test_resume_preserves_open_position_and_realized_trades(tmp_path):
     report_path = tmp_path / "report.json"
     original = PaperLive(Mock(), pd.DataFrame(), "2", report_path)
@@ -2690,6 +2721,7 @@ def test_startup_history_retries_or_exits_nonzero(
     tmp_path, monkeypatch, capsys, failure, exhausted
 ):
     clock = [NOW]
+    monkeypatch.setattr(paper_live, "running_paper_processes", lambda: [])
 
     class FakeDatetime(datetime):
         @classmethod
@@ -2959,3 +2991,88 @@ def test_batch_restart_requires_confirmation(tmp_path, confirmation, expected):
     output += process.stdout.read()
     assert ("--restart" in output.split("ARGS:")[-1]) is expected
     assert process.wait(timeout=20) == (7 if expected else 0)
+
+
+def test_balance_guard_allows_only_nifty_below_minimum():
+    allow = paper_live.balance_allows_index
+    assert allow("NIFTY", 50_000, 200_000)
+    assert allow("NIFTY", None, 200_000)
+    for symbol in ("NIFTY BANK", "BANKNIFTY", "SENSEX"):
+        assert not allow(symbol, 199_999.99, 200_000)
+        assert not allow(symbol, None, 200_000)
+        assert allow(symbol, 200_000, 200_000)
+        assert allow(symbol, 0, 0)
+
+
+def test_balance_guard_blocks_entry_and_fails_closed(monkeypatch):
+    bot = object.__new__(paper_live.PaperLive)
+    bot.client = Mock()
+    bot.request_data = lambda kind, method, *a, **k: {"availabelBalance": 150000.0}
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MIN_BALANCE_ALL_INDEXES", 200000)
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "SENSEX")
+    assert bot.balance_blocks_entry() is True
+    bot2 = object.__new__(paper_live.PaperLive)
+    bot2.client = Mock()
+    bot2.request_data = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+    assert bot2.balance_blocks_entry() is True
+    bot3 = object.__new__(paper_live.PaperLive)
+    bot3.client = Mock()
+    bot3.request_data = lambda kind, method, *a, **k: {"availabelBalance": 250000.0}
+    assert bot3.balance_blocks_entry() is False
+    monkeypatch.setattr(paper_live, "INDEX_SYMBOL", "NIFTY")
+    bot4 = object.__new__(paper_live.PaperLive)
+    assert bot4.balance_blocks_entry() is False
+
+def _gate_bot(trades=()):
+    bot = object.__new__(paper_live.PaperLive)
+    bot.client = Mock()
+    bot.position = None
+    bot.entry_deadline = None
+    bot._expiries = None
+    bot.index_security_id = "13"
+    bot.report = {"realized_gross_pnl": 0.0, "closed_trades": list(trades)}
+    bot.weekly_entry_cutoff_blocks_entry = lambda now: False
+    bot.entry_window_open = lambda now: True
+    bot.balance_blocks_entry = lambda: False
+    bot.loss_cooldown_blocks_entry = lambda now: False
+    bot.daily_trade_limit_reached = lambda now: False
+    return bot
+
+
+def test_trend_separation_bps_measures_ema_vwap_gap():
+    assert paper_live.trend_separation_bps({"ema_9": 25550.0, "vwap": 25500.0}) == pytest.approx(
+        50 / 25500 * 10_000
+    )
+    assert paper_live.trend_separation_bps({"ema_9": 1.0, "vwap": 0.0}) == 0.0
+
+
+def test_chop_filter_blocks_entry_before_any_api_call(monkeypatch, caplog):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MIN_TREND_SEPARATION_BPS", 50.0)
+    indicators = {"close": 25600.0, "ema_9": 25590.0, "vwap": 25585.0, "rsi": 65.0}
+    bot = _gate_bot()
+    with caplog.at_level("INFO"):
+        bot.maybe_enter(indicators, datetime.now(paper_live.IST), None)
+    assert "reason=CHOP_EMA_VWAP_TOO_CLOSE" in caplog.text
+    assert bot.client.method_calls == []
+
+
+def test_chop_filter_disabled_by_default_value(monkeypatch, caplog):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MIN_TREND_SEPARATION_BPS", 0)
+    indicators = {"close": 25600.0, "ema_9": 25590.0, "vwap": 25585.0, "rsi": 65.0}
+    bot = _gate_bot()
+    bot.request_data = Mock(side_effect=RuntimeError("stop here"))
+    with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="stop here"):
+        bot.maybe_enter(indicators, datetime.now(paper_live.IST), None)
+    assert "CHOP_EMA_VWAP_TOO_CLOSE" not in caplog.text
+
+
+def test_consecutive_loss_kill_switch_is_isolated_per_bot_report(monkeypatch):
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 2)
+    loss = {"gross_pnl": -100.0}
+    win = {"gross_pnl": 50.0}
+    halted = _gate_bot([win, loss, loss])
+    active = _gate_bot([loss, win, loss])
+    assert halted.loss_limit_reached() is True
+    assert active.loss_limit_reached() is False
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_MAX_CONSECUTIVE_LOSSES", 0)
+    assert halted.loss_limit_reached() is False
