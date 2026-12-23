@@ -14,6 +14,8 @@ import pytest
 
 # Isolate credentials before test collection imports application configuration.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ.setdefault("PAPER_LIVE_MIN_BALANCE_ALL_INDEXES", "0")
+os.environ.setdefault("PAPER_LIVE_MIN_TREND_SEPARATION_BPS", "0")
 for _name in ("DHAN_ACCESS_TOKEN", "DHAN_CLIENT_ID", "DHAN_PIN", "DHAN_TOTP_CODE", "DHAN_TOTP_SECRET"):
     os.environ.pop(_name, None)
 _credential_directory = tempfile.TemporaryDirectory(prefix="dhan-test-credentials-")
