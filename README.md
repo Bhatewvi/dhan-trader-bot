@@ -176,6 +176,36 @@ The [configuration template](.env.example) documents these optional controls:
 - `PAPER_LIVE_SKIP_EXPIRY_DAY=false`: when enabled, blocks new entries for the
   active expiry day; protective exits continue.
 
+### VIX and market-regime telemetry
+
+PAPER LIVE DATA observes India VIX on a background timer at 60-second intervals
+through the shared paced Dhan REST client. Quotes older than 180 seconds are
+tagged `STALE`; missing or invalid values remain `ERROR` with no fallback value.
+The default `VIX_FILTER_ENABLED=false` and `REGIME_FILTER_ENABLED=false` preserve
+entries while recording `ALLOW` or `WOULD_BLOCK:<reason>`. VIX bands are 11.5,
+18 and 22, with a 15% day-open spike threshold. Complete five-minute bars produce
+20th-percentile ATR/BB-width compression and a 0.5-ATR EMA9/VWAP extension
+diagnostic. These checks apply only to new entries; protective exits and session
+flattening do not consult the regime guard.
+
+### Put-call ratio (PCR) telemetry
+
+PAPER LIVE DATA observes near-ATM open-interest PCR in a background thread every
+60 seconds, using the shared paced Dhan REST client. NIFTY and BANKNIFTY use ATM
+plus/minus 5 strikes; SENSEX uses ATM plus/minus 6. `PCR_FILTER_ENABLED=false` keeps entry behavior
+unchanged and logs `ALLOW` or `WOULD_BLOCK:<reason>` with the observed PCR, its
+15-minute delta, age, status, and strike window. The 15-minute delta remains
+unavailable until enough observations exist. Data older than 180 seconds is
+`STALE`; missing, rate-limited, or invalid data never gets a fallback value.
+
+The optional directional gate can be enabled for PAPER entries with
+`PCR_FILTER_ENABLED=true`. It uses near-ATM OI PCR and its 15-minute delta:
+CE entries are flagged below 0.85 or above 1.50 when delta is below -0.05; PE
+entries are flagged above 1.15 or below 0.65 when delta is above +0.05. The
+0.90 through 1.05 neutral range does not block. Missing, stale, rate-limited, or warming
+data does not block. PCR only gates new entries; protective exits and session
+flattening do not consult it.
+
 Paper entries and exits record the broker-listed contract's DTE, expiry-day flag,
 weekday, and observed entry indicators. Missing historical expiry context is
 `NOT_OBSERVED`. Each index process has a transient-data circuit breaker; while
