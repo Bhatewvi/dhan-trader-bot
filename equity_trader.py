@@ -466,6 +466,14 @@ class EquityWorker:
                 f"{self.symbol} has persisted LIVE state; broker reconciliation is required"
             )
         if saved.get("session_date") != self.clock_fn().astimezone(IST).date().isoformat():
+            if position_data is not None and self.config.mode != "LIVE":
+                # Paper positions are intraday and have no broker side to reconcile.
+                logger.warning(
+                    "%s: discarding stale paper position from prior session %s",
+                    self.symbol,
+                    saved.get("session_date"),
+                )
+                return
             if position_data is not None or saved.get("pending_order"):
                 raise RuntimeError(
                     f"{self.symbol} has prior-session state; operator reconciliation is required"
