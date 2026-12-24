@@ -241,6 +241,52 @@ def _paper_nonnegative(name: str, integer: bool = False, default=0):
     return value
 
 
+def _regime_positive(name: str, default):
+    value = _paper_nonnegative(name, default=default)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
+VIX_OBSERVER_ENABLED = _env_bool("VIX_OBSERVER_ENABLED", True)
+VIX_FILTER_ENABLED = _env_bool("VIX_FILTER_ENABLED", False)
+REGIME_FILTER_ENABLED = _env_bool("REGIME_FILTER_ENABLED", False)
+PCR_OBSERVER_ENABLED = _env_bool("PCR_OBSERVER_ENABLED", True)
+PCR_FILTER_ENABLED = _env_bool("PCR_FILTER_ENABLED", False)
+VIX_POLL_INTERVAL_SECONDS = _regime_positive("VIX_POLL_INTERVAL_SECONDS", 60.0)
+VIX_STALE_AFTER_SECONDS = _regime_positive("VIX_STALE_AFTER_SECONDS", 180.0)
+if VIX_POLL_INTERVAL_SECONDS < 1.15:
+    raise ValueError("VIX_POLL_INTERVAL_SECONDS must be at least 1.15 seconds")
+PCR_POLL_INTERVAL_SECONDS = _regime_positive("PCR_POLL_INTERVAL_SECONDS", 60.0)
+PCR_STALE_AFTER_SECONDS = _regime_positive("PCR_STALE_AFTER_SECONDS", 180.0)
+if PCR_POLL_INTERVAL_SECONDS < 3.15:
+    raise ValueError("PCR_POLL_INTERVAL_SECONDS must be at least 3.15 seconds")
+if PCR_POLL_INTERVAL_SECONDS >= PCR_STALE_AFTER_SECONDS:
+    raise ValueError("PCR_POLL_INTERVAL_SECONDS must be below PCR_STALE_AFTER_SECONDS")
+if PCR_FILTER_ENABLED and not PCR_OBSERVER_ENABLED:
+    raise ValueError("PCR_FILTER_ENABLED requires PCR_OBSERVER_ENABLED")
+VIX_MIN_THRESHOLD = _regime_positive("VIX_MIN_THRESHOLD", 11.5)
+VIX_NORMAL_MAX = _regime_positive("VIX_NORMAL_MAX", 18.0)
+VIX_ELEVATED_MAX = _regime_positive("VIX_ELEVATED_MAX", 22.0)
+VIX_MAX_THRESHOLD = _regime_positive("VIX_MAX_THRESHOLD", 22.0)
+VIX_MAX_INTRADAY_SPIKE_PCT = _regime_positive(
+    "VIX_MAX_INTRADAY_SPIKE_PCT", 15.0
+)
+REGIME_LOOKBACK_BARS = _paper_nonnegative(
+    "REGIME_LOOKBACK_BARS", integer=True, default=20
+)
+if REGIME_LOOKBACK_BARS < 2:
+    raise ValueError("REGIME_LOOKBACK_BARS must be at least 2")
+REGIME_LOW_VOL_PERCENTILE = _regime_positive(
+    "REGIME_LOW_VOL_PERCENTILE", 0.20
+)
+if REGIME_LOW_VOL_PERCENTILE >= 1:
+    raise ValueError("REGIME_LOW_VOL_PERCENTILE must be below 1")
+REGIME_EXTENSION_ATR_MULTIPLIER = _regime_positive(
+    "REGIME_EXTENSION_ATR_MULTIPLIER", 0.5
+)
+
+
 def _paper_entry_time(name: str):
     raw = os.getenv(name, "").strip()
     if not raw:

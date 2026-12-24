@@ -738,7 +738,9 @@ def test_entry_rejection_logs_structured_context_without_changing_guards(
     assert {name: getattr(config, name) for name in guard_names} == original_guards
     assert bot.position is None
     assert bot.report["live_orders_enabled"] is False
-    assert bot.report_path.read_bytes() == original_report
+    assert bot.report_path.read_bytes() != original_report
+    assert bot.report["market_regime"]["spread_depth_decision"] == "BLOCK:SPREAD_LIMIT"
+    assert bot.report["market_regime"]["quote_rejection"]["spread_bps"] > 25
     bot.client.place_order.assert_not_called()
 
 
@@ -2302,7 +2304,9 @@ def test_entry_is_blocked_after_session_deadline(tmp_path):
 
 def test_entry_is_blocked_if_quote_arrives_after_session_deadline(tmp_path, monkeypatch):
     deadline = datetime.now(IST)
-    moments = iter([deadline - timedelta(seconds=1), deadline + timedelta(seconds=1)])
+    moments = iter([
+        deadline - timedelta(seconds=1), deadline, deadline, deadline + timedelta(seconds=1),
+    ])
 
     class FakeDatetime(datetime):
         @classmethod
@@ -2655,6 +2659,18 @@ def test_preopen_waits_and_retries_transient_startup_failures(tmp_path, monkeypa
             self.position = None
             self.report = {}
 
+        def start_vix_observer(self):
+            calls.append(("vix_start", clock[0]))
+
+        def stop_vix_observer(self):
+            calls.append(("vix_stop", clock[0]))
+
+        def start_pcr_observer(self):
+            pass
+
+        def stop_pcr_observer(self):
+            pass
+
         def maybe_exit(self):
             pass
 
@@ -2815,6 +2831,7 @@ def _gate_bot(trades=()):
     bot.balance_blocks_entry = lambda: False
     bot.loss_cooldown_blocks_entry = lambda now: False
     bot.daily_trade_limit_reached = lambda now: False
+    bot.record_regime_evaluation = lambda *args, **kwargs: {"regime_decision": "ALLOW"}
     return bot
 
 
