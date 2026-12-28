@@ -6,7 +6,7 @@ Aggregates tick data into OHLCV candles.
 import asyncio
 import math
 from collections import deque
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Callable, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,7 @@ class CandleBuilder:
         timeframe_seconds: int = CANDLE_TIMEFRAME_SECONDS,
         max_candles: int = 100,
         on_candle_complete: Optional[Callable[[Candle], None]] = None,
+        max_fill_periods: int = 0,
     ):
         """
         Initialize the candle builder.
@@ -47,6 +48,7 @@ class CandleBuilder:
             raise ValueError("max_candles must be a positive integer")
         self.timeframe_seconds = timeframe_seconds
         self.max_candles = max_candles
+        self.max_fill_periods = max(0, int(max_fill_periods))
         self.on_candle_complete = on_candle_complete
 
         # Current candle being built
@@ -141,13 +143,41 @@ class CandleBuilder:
             elif candle_start > self._current_candle_start:
                 if crosses_boundary and self._current_candle is not None:
                     self._current_candle.volume_complete = False
-                gap = (
-                    (candle_start - self._current_candle_start).total_seconds()
-                    > self.timeframe_seconds
+                missing = (
+                    int(
+                        (candle_start - self._current_candle_start).total_seconds()
+                        // self.timeframe_seconds
+                    )
+                    - 1
                 )
-                if gap and candle_start.date() == self._current_candle_start.date():
-                    self._current_candle.gap_after = True
-                completed_candle = self._complete_current_candle()
+                same_day = candle_start.date() == self._current_candle_start.date()
+                if same_day and 0 < missing <= self.max_fill_periods:
+                    # No trades in those periods: carry the last close forward.
+                    completed_candle = self._complete_current_candle()
+                    last_close = completed_candle.close
+                    for step in range(1, missing + 1):
+                        self._current_candle_start = (
+                            self._current_candle_start
+                            + timedelta(seconds=self.timeframe_seconds)
+                        )
+                        self._current_candle = Candle(
+                            timestamp=self._current_candle_start,
+                            open=last_close,
+                            high=last_close,
+                            low=last_close,
+                            close=last_close,
+                            volume=0,
+                            volume_complete=True,
+                        )
+                        self._ticks_in_candle = 0
+                        completed_candle = self._complete_current_candle()
+                    missing = 0
+                    gap = False
+                else:
+                    gap = missing > 0
+                    if gap and same_day:
+                        self._current_candle.gap_after = True
+                    completed_candle = self._complete_current_candle()
                 self._start_new_candle(tick, candle_start, delta, volume_complete)
                 if gap and candle_start.date() == completed_candle.timestamp.date():
                     self._current_candle.gap_before = True

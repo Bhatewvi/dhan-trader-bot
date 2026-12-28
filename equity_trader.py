@@ -423,7 +423,8 @@ class EquityWorker:
             maxsize=queue_size or config.tick_queue_size
         )
         self.candle_builder = CandleBuilder(
-            timeframe_seconds=config.timeframe_seconds
+            timeframe_seconds=config.timeframe_seconds,
+            max_fill_periods=config.max_candle_fill_periods,
         )
         self.strategy = EquityStrategy(config.rsi_entry_threshold)
         self.position: Optional[EquityPosition] = None
@@ -473,6 +474,7 @@ class EquityWorker:
                     self.symbol,
                     saved.get("session_date"),
                 )
+                await self._persist()
                 return
             if position_data is not None or saved.get("pending_order"):
                 raise RuntimeError(

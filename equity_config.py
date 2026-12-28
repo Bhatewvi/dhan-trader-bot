@@ -90,6 +90,8 @@ class EquityConfig:
         "EQUITY_FUTURE_TOLERANCE_SECONDS", "0.999"
     )
     tick_queue_size: int = _nonnegative_int("EQUITY_TICK_QUEUE_SIZE", "256")
+    # Quiet periods up to this many candles are filled with flat candles.
+    max_candle_fill_periods: int = _nonnegative_int("EQUITY_MAX_CANDLE_FILL", "5")
     market_open: time = _clock_time("EQUITY_MARKET_OPEN", "09:15")
     entry_cutoff: time = _clock_time("EQUITY_ENTRY_CUTOFF", "15:00")
     square_off: time = _clock_time("EQUITY_SQUARE_OFF", "15:20")
