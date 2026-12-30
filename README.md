@@ -157,13 +157,17 @@ The [configuration template](.env.example) documents these optional controls:
   `PAPER_LIVE_STOP_COOLDOWN_SECONDS`.
 - `PAPER_LIVE_MAX_SPREAD_POINTS=0`: entry-only absolute spread cap. Both enabled
   point/bps caps must pass; protective sells are never spread-gated.
+- Entry quote telemetry uses explicit `ALLOW`, `REJECT_INVALID_BOOK`,
+  `REJECT_STALE_QUOTE`, `REJECT_SPREAD`, or `REJECT_DEPTH` decisions; no quote
+  decision is used to suppress protective exits.
 - `PAPER_LIVE_REQUIRE_TREND_ALIGNMENT=true`: preserves existing close/EMA9/VWAP
   alignment; toggle only for a PAPER A/B test.
 - `PAPER_LIVE_PREVIOUS_BAR_BREAKOUT=false`: optional completed-bar filter; CE close
   must exceed the prior completed bar high, PE close must be below its low.
-- `PAPER_LIVE_EXIT_PRIORITY=false`: opt in to skip chart REST requests while
-  holding and to suppress scale-ins; protective quotes retain freshness/depth
-  checks and global pacing. This changes evaluation order, not execution quality:
+- `PAPER_LIVE_EXIT_PRIORITY=true`: default; skip chart REST requests while
+  holding and suppress scale-ins so the loop prioritizes protective quotes.
+  Setting it false is an explicit opt-out. Protective quotes retain freshness,
+  executable-depth checks, and global pacing. This changes evaluation order, not execution quality:
   zero slippage is not guaranteed, and tick slippage is `NOT_OBSERVED` unless logged.
 - `PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST=11:00`: after this time through 11:30 IST,
   block new positions and pyramid scale-ins during the morning window for NIFTY
@@ -193,8 +197,13 @@ flattening do not consult the regime guard.
 PAPER LIVE DATA observes near-ATM open-interest PCR in a background thread every
 60 seconds, using the shared paced Dhan REST client. NIFTY and BANKNIFTY use ATM
 plus/minus 5 strikes; SENSEX uses ATM plus/minus 6. `PCR_FILTER_ENABLED=false` keeps entry behavior
-unchanged and logs `ALLOW` or `WOULD_BLOCK:<reason>` with the observed PCR, its
-15-minute delta, age, status, and strike window. The 15-minute delta remains
+unchanged and records `pcr_decision=ALLOW_SHADOW` plus the observer verdict in
+`pcr_shadow_decision`, with observed PCR,
+15-minute delta, age, status, and strike window. Decisions are recorded as
+`ALLOW_SHADOW` plus `pcr_shadow_decision` (`WOULD_BLOCK_BEARISH_CE`,
+`WOULD_BLOCK_OVERBOUGHT_CE`, `WOULD_BLOCK_BULLISH_PE`,
+`WOULD_BLOCK_OVERSOLD_PE`, `NEUTRAL_PRICE_ACTION`, or `UNAVAILABLE_<STATUS>`).
+The 15-minute delta remains
 unavailable until enough observations exist. Data older than 180 seconds is
 `STALE`; missing, rate-limited, or invalid data never gets a fallback value.
 
@@ -202,9 +211,11 @@ The optional directional gate can be enabled for PAPER entries with
 `PCR_FILTER_ENABLED=true`. It uses near-ATM OI PCR and its 15-minute delta:
 CE entries are flagged below 0.85 or above 1.50 when delta is below -0.05; PE
 entries are flagged above 1.15 or below 0.65 when delta is above +0.05. The
-0.90 through 1.05 neutral range does not block. Missing, stale, rate-limited, or warming
-data does not block. PCR only gates new entries; protective exits and session
-flattening do not consult it.
+0.90 through 1.05 neutral range allows. `PCR_FAIL_CLOSED_ON_UNAVAILABLE=true`
+blocks optional PCR-gated entries when data is stale, rate-limited, disabled, or
+in error; setting it false records `NO_BLOCK_STALE`. PCR only gates new entries;
+protective exits and session flattening do not consult it. A missing signal is
+recorded as `NO_SIGNAL`.
 
 Paper entries and exits record the broker-listed contract's DTE, expiry-day flag,
 weekday, and observed entry indicators. Missing historical expiry context is

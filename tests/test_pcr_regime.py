@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -47,15 +48,17 @@ def test_near_atm_oi_pcr_rejects_missing_leg_oi_without_fallback():
 
 
 @pytest.mark.parametrize(
-    ("side", "pcr", "delta", "reason"),
+    ("side", "pcr", "delta", "shadow", "enforced_decision"),
     [
-        ("ce", 0.849, -0.051, "PCR_CE_LOW_WITH_FALLING_DELTA"),
-        ("ce", 1.501, -0.051, "PCR_CE_HIGH_WITH_FALLING_DELTA"),
-        ("pe", 1.151, 0.051, "PCR_PE_HIGH_WITH_RISING_DELTA"),
-        ("pe", 0.649, 0.051, "PCR_PE_LOW_WITH_RISING_DELTA"),
+        ("ce", 0.849, -0.051, "WOULD_BLOCK_BEARISH_CE", "BLOCK_PCR_BEARISH"),
+        ("ce", 1.501, -0.051, "WOULD_BLOCK_OVERBOUGHT_CE", "BLOCK_PCR_OVERBOUGHT"),
+        ("pe", 1.151, 0.051, "WOULD_BLOCK_BULLISH_PE", "BLOCK_PCR_BULLISH"),
+        ("pe", 0.649, 0.051, "WOULD_BLOCK_OVERSOLD_PE", "BLOCK_PCR_OVERSOLD"),
     ],
 )
-def test_pcr_directional_rules_are_log_only_by_default(side, pcr, delta, reason):
+def test_pcr_directional_rules_are_log_only_by_default(
+    side, pcr, delta, shadow, enforced_decision
+):
     observed = {
         "pcr_oi": pcr, "pcr_delta_15m": delta, "pcr_age_s": 0.0,
         "pcr_status": "FRESH",
@@ -64,8 +67,10 @@ def test_pcr_directional_rules_are_log_only_by_default(side, pcr, delta, reason)
     log_only = evaluate_pcr(observed, side, enabled=False)
     enforced = evaluate_pcr(observed, side, enabled=True)
 
-    assert log_only["pcr_decision"] == f"WOULD_BLOCK:{reason}"
-    assert enforced["pcr_decision"] == f"BLOCK:{reason}"
+    assert log_only["pcr_decision"] == "ALLOW_SHADOW"
+    assert log_only["pcr_shadow_decision"] == shadow
+    assert enforced["pcr_decision"] == enforced_decision
+    assert enforced["pcr_shadow_decision"] == shadow
 
 
 @pytest.mark.parametrize(
@@ -89,16 +94,27 @@ def test_pcr_rule_boundaries_and_neutral_range_do_not_block(side, pcr, delta):
     assert result["pcr_decision"] == expected
 
 
-@pytest.mark.parametrize("status", ["WARMING", "STALE", "RATE_LIMITED", "ERROR", "DISABLED"])
-def test_unavailable_pcr_never_blocks_entries(status):
+@pytest.mark.parametrize("status", ["STALE", "RATE_LIMITED", "ERROR", "DISABLED"])
+def test_unavailable_pcr_has_explicit_strict_and_permissive_outcomes(status):
     age = 181.0 if status == "STALE" else 1.0
     result = evaluate_pcr({
         "pcr_oi": 0.5, "pcr_delta_15m": -0.2, "pcr_age_s": age,
         "pcr_status": status,
     }, "ce", enabled=True)
 
-    assert not result["pcr_decision"].startswith("BLOCK:")
-    assert result["pcr_decision"] == "ALLOW_DATA_UNAVAILABLE"
+    assert result["pcr_decision"] == "BLOCK_PCR_UNAVAILABLE"
+    assert result["pcr_shadow_decision"] == f"UNAVAILABLE_{status}"
+    permissive = evaluate_pcr({
+        "pcr_oi": None, "pcr_delta_15m": None, "pcr_age_s": age,
+        "pcr_status": status,
+    }, "ce", enabled=True, strict_unavailable=False)
+    assert permissive["pcr_decision"] == "NO_BLOCK_STALE"
+
+
+def test_pcr_without_signal_is_explicit_no_signal():
+    result = evaluate_pcr({}, None, enabled=True)
+    assert result["pcr_decision"] == "NO_SIGNAL"
+    assert result["pcr_shadow_decision"] == "NO_SIGNAL"
 
 
 def test_observer_calculates_15m_delta_and_marks_old_samples_stale(monkeypatch):
@@ -188,7 +204,7 @@ def test_paper_live_pcr_fetch_uses_paced_client_and_selected_expiry(
 
 
 def test_pcr_filter_disabled_logs_would_block_but_preserves_paper_entry(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     fixed_now = datetime(2026, 12, 23, 9, 32, tzinfo=IST)
 
@@ -200,6 +216,7 @@ def test_pcr_filter_disabled_logs_would_block_but_preserves_paper_entry(
     monkeypatch.setattr(paper_live, "datetime", SessionDatetime)
     monkeypatch.setattr(base_tests, "datetime", SessionDatetime)
     monkeypatch.setattr(paper_live, "PCR_FILTER_ENABLED", False)
+    caplog.set_level("INFO", logger="scalping_bot")
     bot = make_entry_bot(tmp_path)
     monkeypatch.setattr(bot._pcr_observer, "snapshot", lambda: {
         "pcr_oi": 0.80, "pcr_delta_15m": -0.10, "pcr_age_s": 0.0,
@@ -210,11 +227,37 @@ def test_pcr_filter_disabled_logs_would_block_but_preserves_paper_entry(
     bot.maybe_enter(LONG_SIGNAL, fixed_now)
 
     assert bot.position is not None
-    assert bot.position["market_regime"]["pcr_decision"] == (
-        "WOULD_BLOCK:PCR_CE_LOW_WITH_FALLING_DELTA"
+    assert bot.position["market_regime"]["pcr_decision"] == "ALLOW_SHADOW"
+    assert bot.position["market_regime"]["pcr_shadow_decision"] == (
+        "WOULD_BLOCK_BEARISH_CE"
     )
+    assert bot.position["market_regime"]["spread_depth_decision"] == "ALLOW"
     assert bot.position["market_regime"]["pcr_filter_enabled"] is False
     assert bot.client.place_order.call_count == 0
+    assert "NOT_EVALUATED" not in caplog.text
+    regime_events = [
+        json.loads(record.message.split("PAPER_REGIME_EVAL ", 1)[1])
+        for record in caplog.records
+        if "PAPER_REGIME_EVAL " in record.message
+    ]
+    entry_events = [
+        json.loads(record.message.split("PAPER_TRADE_ENTRY ", 1)[1])
+        for record in caplog.records
+        if "PAPER_TRADE_ENTRY " in record.message
+    ]
+    assert regime_events[-1]["spread_depth_decision"] == "ALLOW"
+    assert entry_events[-1]["spread_depth_decision"] == "ALLOW"
+    assert (
+        entry_events[-1]["market_regime"]["spread_depth_decision"]
+        == regime_events[-1]["spread_depth_decision"]
+    )
+
+
+def test_regime_without_signal_has_explicit_decisions(tmp_path):
+    bot = make_entry_bot(tmp_path)
+    regime = bot.record_regime_evaluation(None, None)
+    assert regime["pcr_decision"] == "NO_SIGNAL"
+    assert regime["spread_depth_decision"] == "NO_SIGNAL"
 
 
 def test_pcr_filter_does_not_gate_protective_exit(tmp_path, monkeypatch):
@@ -273,9 +316,7 @@ def test_enabled_pcr_filter_blocks_new_entry_before_chain_request(tmp_path, monk
     bot.maybe_enter(LONG_SIGNAL, fixed_now)
 
     assert bot.position is None
-    assert bot.report["market_regime"]["pcr_decision"] == (
-        "BLOCK:PCR_CE_LOW_WITH_FALLING_DELTA"
-    )
+    assert bot.report["market_regime"]["pcr_decision"] == "BLOCK_PCR_BEARISH"
     bot.client.expiry_list.assert_not_called()
     bot.client.option_chain.assert_not_called()
     bot.client.place_order.assert_not_called()
