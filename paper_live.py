@@ -64,7 +64,6 @@ from config import (
     PAPER_LIVE_TP1_BOOK_PERCENT,
     PAPER_LIVE_BREAKEVEN_BUFFER_POINTS,
     PAPER_LIVE_RUNNER_TRAIL_POINTS,
-    PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET,
     PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_REQUIRE_SIGNAL_TRANSITION,
     PAPER_LIVE_REQUIRE_TREND_ALIGNMENT,
@@ -81,11 +80,29 @@ from config import (
     PAPER_LIVE_PYRAMID_MOVE_SL_TO_BREAKEVEN,
     PAPER_LIVE_PYRAMID_TRAIL_IN_PROFIT,
     PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST,
+    PCR_FILTER_ENABLED,
+    PCR_FAIL_CLOSED_ON_UNAVAILABLE,
+    PCR_OBSERVER_ENABLED,
+    PCR_POLL_INTERVAL_SECONDS,
+    PCR_STALE_AFTER_SECONDS,
+    REGIME_EXTENSION_ATR_MULTIPLIER,
+    REGIME_FILTER_ENABLED,
+    REGIME_LOOKBACK_BARS,
+    REGIME_LOW_VOL_PERCENTILE,
     RSI_OVERBOUGHT,
     RSI_OVERSOLD,
     STOP_LOSS_POINTS,
     TARGET_POINTS,
     TRADING_END_TIME,
+    VIX_ELEVATED_MAX,
+    VIX_FILTER_ENABLED,
+    VIX_MAX_INTRADAY_SPIKE_PCT,
+    VIX_MAX_THRESHOLD,
+    VIX_MIN_THRESHOLD,
+    VIX_NORMAL_MAX,
+    VIX_OBSERVER_ENABLED,
+    VIX_POLL_INTERVAL_SECONDS,
+    VIX_STALE_AFTER_SECONDS,
     get_dhan_context,
 )
 from indicators import get_latest_indicators
@@ -102,6 +119,14 @@ from utils import (
     select_banknifty_monthly_expiry,
     trading_deadline,
 )
+from vix_regime import (
+    MarketRegimeGuard,
+    VixObserver,
+    extract_vix_quote,
+    resolve_india_vix_security_id,
+    structure_regime_metrics,
+)
+from pcr_regime import PcrObserver, evaluate_pcr
 
 IST = ZoneInfo("Asia/Kolkata")
 MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
@@ -523,6 +548,77 @@ class QuoteRejection(ValueError):
         self.context = context
 
 
+def evaluate_spread_depth(
+    side, *, bid=None, ask=None, spread_points=None, spread_bps=None,
+    max_spread_bps=0.0, max_spread_points=0.0, depth_qty=None,
+    min_depth_qty=0, quote_age_s=None, max_quote_age_s=MAX_QUOTE_AGE_SECONDS,
+    depth_gating_active=False,
+):
+    if side is None:
+        return "NO_SIGNAL"
+
+    def valid_number(value):
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+
+    if (
+        not valid_number(bid) or bid <= 0
+        or not valid_number(ask) or ask <= 0 or ask < bid
+    ):
+        return "REJECT_INVALID_BOOK"
+    if (
+        spread_points is not None
+        and (not valid_number(spread_points) or spread_points < 0)
+    ) or (
+        spread_bps is not None
+        and (not valid_number(spread_bps) or spread_bps < 0)
+    ):
+        return "REJECT_INVALID_BOOK"
+    if (
+        not valid_number(quote_age_s) or quote_age_s < 0
+        or not valid_number(max_quote_age_s) or quote_age_s > max_quote_age_s
+    ):
+        return "REJECT_STALE_QUOTE"
+    points = spread_points if valid_number(spread_points) else ask - bid
+    bps = (
+        spread_bps if valid_number(spread_bps)
+        else (ask - bid) / ((ask + bid) / 2) * 10000
+    )
+    if (
+        (valid_number(max_spread_bps) and max_spread_bps > 0 and bps > max_spread_bps)
+        or (
+            valid_number(max_spread_points)
+            and max_spread_points > 0
+            and points > max_spread_points
+        )
+    ):
+        return "REJECT_SPREAD"
+    if depth_gating_active and (
+        not valid_number(depth_qty)
+        or not valid_number(min_depth_qty)
+        or min_depth_qty < 0
+        or depth_qty < min_depth_qty
+    ):
+        return "REJECT_DEPTH"
+    return "ALLOW"
+
+
+def spread_depth_decision_for_quote_error(error):
+    reason = getattr(error, "reason", "")
+    if reason.startswith("LTT_"):
+        return "REJECT_STALE_QUOTE"
+    if reason.startswith("SPREAD_"):
+        return "REJECT_SPREAD"
+    if reason == "DEPTH_LIMIT" or "Insufficient displayed" in str(error):
+        return "REJECT_DEPTH"
+    if reason or "Invalid option market" in str(error) or "Invalid option quote" in str(error):
+        return "REJECT_INVALID_BOOK"
+    return None
+
+
 def quote_rejection_context(
     item, security_id, side, now, trade_time=None, future_tolerance_seconds=0.0
 ):
@@ -574,6 +670,7 @@ def quote_rejection_context(
         "spread_bps": spread_bps,
         "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS,
         "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
+        "quote_age_s": age,
     }
 
 
@@ -665,23 +762,52 @@ def executable_quote(
     if best_bid is None or best_ask is None or best_bid > best_ask:
         raise ValueError("Invalid or crossed option market")
     spread_bps = (best_ask - best_bid) / ((best_ask + best_bid) / 2) * 10000
-    if side == "buy" and PAPER_LIVE_MAX_SPREAD_BPS and spread_bps > PAPER_LIVE_MAX_SPREAD_BPS:
+    decision = evaluate_spread_depth(
+        "ENTRY" if side == "buy" else None,
+        bid=best_bid,
+        ask=best_ask,
+        spread_points=best_ask - best_bid,
+        spread_bps=spread_bps,
+        max_spread_bps=PAPER_LIVE_MAX_SPREAD_BPS,
+        max_spread_points=PAPER_LIVE_MAX_SPREAD_POINTS,
+        depth_qty=quantity,
+        min_depth_qty=quantity,
+        quote_age_s=age,
+        max_quote_age_s=MAX_QUOTE_AGE_SECONDS,
+        depth_gating_active=side == "buy",
+    )
+    if (
+        decision == "REJECT_SPREAD" and side == "buy"
+        and PAPER_LIVE_MAX_SPREAD_BPS and spread_bps > PAPER_LIVE_MAX_SPREAD_BPS
+    ):
         raise QuoteRejection(
             "SPREAD_LIMIT",
             f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
-            quote_rejection_context(item, security_id, side, now, trade_time),
+            {
+                **quote_rejection_context(item, security_id, side, now, trade_time),
+                "spread_depth_decision": decision,
+            },
         )
-    if (side == "buy" and PAPER_LIVE_MAX_SPREAD_POINTS
-            and Decimal(str(best_ask)) - Decimal(str(best_bid)) > Decimal(str(PAPER_LIVE_MAX_SPREAD_POINTS))):
+    if (
+        decision == "REJECT_SPREAD" and side == "buy"
+        and PAPER_LIVE_MAX_SPREAD_POINTS
+    ):
         raise QuoteRejection(
             "SPREAD_POINTS_LIMIT", "Option entry spread exceeds configured point limit",
-            quote_rejection_context(item, security_id, side, now, trade_time),
+            {
+                **quote_rejection_context(item, security_id, side, now, trade_time),
+                "spread_depth_decision": decision,
+            },
         )
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
             "best_ask": best_ask, "spread_points": best_ask - best_bid,
             "spread_bps": spread_bps,
+            "quote_age_s": age,
+            "depth_qty": quantity if side == "buy" else None,
+            "min_depth_qty": quantity if side == "buy" else None,
+            "spread_depth_decision": decision,
             "last_trade_time": trade_time.isoformat(),
             "ltt_age_seconds": round(age, 6),
             "future_delta_seconds": round(future_delta, 6),
@@ -830,6 +956,37 @@ class PaperLive:
                  entry_deadline=None, index_security_id=None):
         self.client = client
         self._api_circuit_breaker = TransportBreaker()
+        self._vix_security_id = None
+        self._entry_in_progress = False
+        self._vix_observer = VixObserver(
+            self._fetch_vix_quote,
+            enabled=VIX_OBSERVER_ENABLED,
+            poll_interval_seconds=VIX_POLL_INTERVAL_SECONDS,
+            stale_after_seconds=VIX_STALE_AFTER_SECONDS,
+            should_poll=lambda: (
+                self.position is None and not self._entry_in_progress
+            ),
+        )
+        self._pcr_observer = PcrObserver(
+            self._fetch_pcr_chain,
+            INDEX_SYMBOL,
+            enabled=PCR_OBSERVER_ENABLED,
+            poll_interval_seconds=PCR_POLL_INTERVAL_SECONDS,
+            stale_after_seconds=PCR_STALE_AFTER_SECONDS,
+            should_poll=lambda: (
+                self.position is None and not self._entry_in_progress
+            ),
+        )
+        self._regime_guard = MarketRegimeGuard(
+            vix_filter_enabled=VIX_FILTER_ENABLED,
+            regime_filter_enabled=REGIME_FILTER_ENABLED,
+            vix_min=VIX_MIN_THRESHOLD,
+            vix_normal_max=VIX_NORMAL_MAX,
+            vix_elevated_max=VIX_ELEVATED_MAX,
+            vix_max=VIX_MAX_THRESHOLD,
+            max_intraday_spike_pct=VIX_MAX_INTRADAY_SPIKE_PCT,
+            stale_after_seconds=VIX_STALE_AFTER_SECONDS,
+        )
         self._request_times = {}
         self._quote_rejection_logs = {}
         self._data_auth_rejected = False
@@ -868,6 +1025,7 @@ class PaperLive:
             ],
             "closed_trades": [],
             "open_position": None,
+            "market_regime": {},
             "realized_gross_pnl": 0.0,
             "last_completed_candle": None,
             "winning_trades": 0,
@@ -927,6 +1085,7 @@ class PaperLive:
                 trail = None
         else:
             trail = None
+        self.report.setdefault("market_regime", {})
         if trail is not None:
             if not isinstance(trail, dict) or not {"peak_bid", "stop_price"} <= trail.keys():
                 raise ValueError("Invalid saved paper step-trail state")
@@ -954,6 +1113,126 @@ class PaperLive:
         )
         self.report["updated_at"] = datetime.now(IST).isoformat()
         save_report(self.report_path, self.report)
+
+    def start_vix_observer(self):
+        if not VIX_OBSERVER_ENABLED:
+            return
+        try:
+            self._vix_security_id = resolve_india_vix_security_id(self.master)
+        except (RuntimeError, ValueError) as error:
+            self._vix_observer.mark_error(error)
+            return
+        self._vix_observer.start()
+
+    def stop_vix_observer(self):
+        self._vix_observer.stop()
+
+    def start_pcr_observer(self):
+        self._pcr_observer.start()
+
+    def stop_pcr_observer(self):
+        self._pcr_observer.stop()
+
+    def _fetch_pcr_chain(self):
+        source_http = self.client.dhan_http
+        client_id = source_http.client_id
+        access_token = source_http.access_token
+        context = DhanContext(client_id, access_token)
+        observer_client = dhanhq(context)
+        observer_client.dhan_http.session.close()
+        observer_http = PaperMarketDataHTTP(client_id, access_token)
+        observer_client.dhan_http = observer_http
+        try:
+            expiry_response = response_data(observer_client.expiry_list(
+                int(self.index_security_id), INDEX_EXCHANGE_SEGMENT,
+            ))
+            expiries = expiry_response.get("data")
+            if not isinstance(expiries, list):
+                raise ValueError("Invalid PCR observer expiry response")
+            today = datetime.now(IST).date()
+            expiry = (
+                select_banknifty_monthly_expiry(expiries, today)
+                if _is_banknifty_symbol(INDEX_SYMBOL)
+                else select_active_expiry(expiries, today)
+            )
+            if not expiry:
+                raise ValueError("No active expiry for PCR observer")
+            chain_response = response_data(observer_client.option_chain(
+                int(self.index_security_id), INDEX_EXCHANGE_SEGMENT, expiry,
+            ))
+            chain = chain_response.get("data")
+            if not isinstance(chain, dict):
+                raise ValueError("Invalid PCR observer option chain")
+            return chain
+        finally:
+            observer_http.session.close()
+
+    def _fetch_vix_quote(self):
+        source_http = self.client.dhan_http
+        client_id = source_http.client_id
+        access_token = source_http.access_token
+        context = DhanContext(client_id, access_token)
+        observer_client = dhanhq(context)
+        observer_client.dhan_http.session.close()
+        observer_http = PaperMarketDataHTTP(client_id, access_token)
+        observer_client.dhan_http = observer_http
+        try:
+            payload = response_data(observer_client.quote_data({
+                "IDX_I": [int(self._vix_security_id)],
+            }))
+            return extract_vix_quote(payload, self._vix_security_id)
+        finally:
+            observer_http.session.close()
+
+    def record_regime_evaluation(self, side, structure, is_expiry_day=None):
+        telemetry = self._regime_guard.evaluate(
+            self._vix_observer.snapshot(),
+            structure,
+            is_expiry_day=is_expiry_day,
+        )
+        telemetry["side"] = side.upper() if isinstance(side, str) else None
+        telemetry.update(evaluate_pcr(
+            self._pcr_observer.snapshot(), side, enabled=PCR_FILTER_ENABLED,
+            strict_unavailable=PCR_FAIL_CLOSED_ON_UNAVAILABLE,
+            stale_after_seconds=PCR_STALE_AFTER_SECONDS,
+        ))
+        telemetry["spread_depth_decision"] = (
+            "NO_SIGNAL" if side is None else "AWAITING_ENTRY_QUOTE"
+        )
+        self.report["market_regime"] = telemetry
+        logger.info(
+            "PAPER_REGIME_EVAL %s",
+            json.dumps(telemetry, separators=(",", ":"), allow_nan=False),
+        )
+        self.persist()
+        return telemetry
+
+    def record_spread_depth_decision(
+        self, regime, decision, *, quote_details=None, rejection=None,
+    ):
+        regime["spread_depth_decision"] = decision
+        if quote_details:
+            for key in ("spread_points", "spread_bps", "quote_age_s", "depth_qty"):
+                if key in quote_details:
+                    regime[key] = quote_details[key]
+        if rejection:
+            regime["quote_rejection"] = rejection
+        self.report["market_regime"] = regime
+        logger.info(
+            "PAPER_REGIME_EVAL %s",
+            json.dumps(regime, separators=(",", ":"), allow_nan=False),
+        )
+        self.persist()
+
+    def pcr_blocks_new_entry(self, regime, side, now):
+        decision = regime.get("pcr_decision", "")
+        if not isinstance(decision, str) or not decision.startswith("BLOCK_PCR_"):
+            return False
+        self.entry_skip_notice(
+            ("pcr_filter", decision, now.date()),
+            f"PAPER_ENTRY_SKIPPED reason={decision} side={side.upper()}",
+        )
+        return True
 
     def _defer_exit_quote(self, rate_limited):
         now = time.monotonic()
@@ -1380,7 +1659,8 @@ class PaperLive:
         return False
 
     def maybe_enter(
-        self, indicators, now, previous_indicators=None, atr=None, previous_candle=None
+        self, indicators, now, previous_indicators=None, atr=None, previous_candle=None,
+        regime_metrics=None,
     ):
         if self.position or self.report["realized_gross_pnl"] <= -MAX_DAILY_LOSS:
             return
@@ -1400,12 +1680,22 @@ class PaperLive:
         if self.loss_limit_reached():
             return
         side = signal_side(indicators)
+        regime = self.record_regime_evaluation(side, regime_metrics)
         logger.info(
             "PAPER_SIGNAL_EVAL side=%s previous_side=%s rsi=%.2f close=%.2f ema_9=%.2f vwap=%.2f",
             side, signal_side(previous_indicators) if previous_indicators else None,
             indicators["rsi"], indicators["close"], indicators["ema_9"], indicators["vwap"],
         )
         if side is None:
+            return
+        if regime["regime_decision"].startswith("BLOCK:"):
+            reason = regime["regime_decision"].split(":", 1)[1]
+            self.entry_skip_notice(
+                ("market_regime", reason, entry_check_now.date()),
+                f"PAPER_ENTRY_SKIPPED reason={reason} side={side.upper()}",
+            )
+            return
+        if self.pcr_blocks_new_entry(regime, side, entry_check_now):
             return
         if PAPER_LIVE_MIN_TREND_SEPARATION_BPS and (
             trend_separation_bps(indicators) < PAPER_LIVE_MIN_TREND_SEPARATION_BPS
@@ -1465,6 +1755,18 @@ class PaperLive:
                 f"Entries paused: active expiry {expiry} is today "
                 "(PAPER_LIVE_SKIP_EXPIRY_DAY=true)",
             )
+            return
+        regime = self.record_regime_evaluation(
+            side, regime_metrics, is_expiry_day=is_expiry_day
+        )
+        if regime["regime_decision"].startswith("BLOCK:"):
+            reason = regime["regime_decision"].split(":", 1)[1]
+            self.entry_skip_notice(
+                ("market_regime", reason, entry_check_now.date()),
+                f"PAPER_ENTRY_SKIPPED reason={reason} side={side.upper()}",
+            )
+            return
+        if self.pcr_blocks_new_entry(regime, side, entry_check_now):
             return
         chain = self.request_data(
             "chain", self.client.option_chain, int(self.index_security_id),
@@ -1527,18 +1829,51 @@ class PaperLive:
         if quantity <= 0:
             raise ValueError("Invalid position quantity")
         quote_details = {}
-        _, ask, trade_time = self.quote(
-            security_id, quantity, "buy", quote_details,
-            option_side=side.upper(), strike=float(strike),
-            selection=selection,
-        )
+        self._entry_in_progress = True
+        try:
+            _, ask, trade_time = self.quote(
+                security_id, quantity, "buy", quote_details,
+                option_side=side.upper(), strike=float(strike),
+                selection=selection,
+            )
+        except QuoteRejection as error:
+            self._entry_in_progress = False
+            decision = (
+                spread_depth_decision_for_quote_error(error)
+                or "REJECT_INVALID_BOOK"
+            )
+            self.record_spread_depth_decision(
+                regime, decision, rejection=error.context,
+            )
+            raise
+        except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
+            self._entry_in_progress = False
+            decision = spread_depth_decision_for_quote_error(error)
+            if decision:
+                self.record_spread_depth_decision(
+                    regime, decision, rejection={"reason": str(error)},
+                )
+            raise
         entry_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
                 or not self.entry_window_open(entry_now)):
             print("Entry skipped: entry window closed while fetching data", flush=True)
+            self._entry_in_progress = False
             return
         if self.weekly_entry_cutoff_blocks_entry(entry_now):
+            self._entry_in_progress = False
             return
+        decision = quote_details.get("spread_depth_decision", "REJECT_INVALID_BOOK")
+        if decision != "ALLOW":
+            self._entry_in_progress = False
+            self.record_spread_depth_decision(
+                regime, decision, quote_details=quote_details,
+            )
+            raise ValueError(f"Entry quote rejected by spread/depth gate: {decision}")
+        self.record_spread_depth_decision(
+            regime, decision, quote_details=quote_details,
+        )
+        self.report["market_regime"] = regime
         self.position = {
             "security_id": security_id, "expiry": metadata["expiry"],
             **expiry_context, "expiry_cycle": expiry_cycle,
@@ -1555,6 +1890,7 @@ class PaperLive:
             "entry_time": entry_now.isoformat(),
             "entry_last_trade_time": trade_time.isoformat(),
             "entry_setup": entry_setup,
+            "market_regime": regime,
             "entry_quote": quote_details,
             "entry_indicators": {key: float(indicators[key]) for key in ("close", "ema_9", "vwap", "rsi")},
             "mfe_points": "NOT_OBSERVED",
@@ -1603,12 +1939,18 @@ class PaperLive:
                 "futures_atr": atr,
                 "stop_points": round(stop_points, 4),
                 "target_points": round(target_points, 4),
+                "regime_decision": regime["regime_decision"],
+                "vix_filter_enabled": VIX_FILTER_ENABLED,
+                "regime_filter_enabled": REGIME_FILTER_ENABLED,
+                "pcr_filter_enabled": PCR_FILTER_ENABLED,
+                "pcr_fail_closed_on_unavailable": PCR_FAIL_CLOSED_ON_UNAVAILABLE,
             },
             "step_trail": {"peak_bid": None, "stop_price": None},
             "stop_loss": max(0.05, ask - stop_points),
             "initial_stop_loss": max(0.05, ask - stop_points),
             "target": ask + target_points,
         }
+        self._entry_in_progress = False
         logger.info(
             "PAPER_TRADE_ENTRY %s",
             json.dumps({
@@ -1619,6 +1961,10 @@ class PaperLive:
                 "expiry_cycle": expiry_cycle,
                 "entry_setup": self.position["entry_setup"],
                 "entry_indicators": self.position["entry_indicators"],
+                "market_regime": self.position["market_regime"],
+                "spread_depth_decision": self.position["market_regime"][
+                    "spread_depth_decision"
+                ],
             }, separators=(",", ":"), allow_nan=False),
         )
         self.persist()
@@ -1845,23 +2191,26 @@ class PaperLive:
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
-        reason = force_reason
+        initial_stop = position.get("initial_stop_loss", position["stop_loss"])
+        sl_price = float(initial_stop)
+        target_price = position.get("target")
+        reason = None
         if now >= trading_deadline(now, TRADING_END_TIME):
             reason = (
                 "DAILY_CUTOFF"
                 if now.astimezone(IST).time() >= clock_time(15, 0)
                 else "SESSION_CUTOFF"
             )
-        initial_stop = position.get("initial_stop_loss", position["stop_loss"])
-        if not reason and bid <= initial_stop:
+        elif bid <= sl_price:
             reason = "STOP_LOSS"
+        elif target_price is not None and bid >= float(target_price):
+            reason = "TARGET"
+        if not reason and force_reason:
+            reason = force_reason
         if not reason:
             reason = self.manage_partial_profit(
                 position, bid, now, quote_details, trade_time
             )
-        if (not reason and bid >= position["target"]
-                and not (position.get("tp1_done") and PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET)):
-            reason = "TARGET"
         if not reason and held >= timedelta(minutes=MAX_POSITION_HOLD_MINUTES):
             if not (
                 PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS
@@ -1879,10 +2228,18 @@ class PaperLive:
             return
         position["state"] = "CLOSED"
         pnl = round((bid - position["entry_price"]) * position["quantity"], 2)
+        breach_age_s = 0.0 if reason in {"STOP_LOSS", "TARGET"} else None
+        exit_evaluation = {
+            "sl_price": sl_price,
+            "target_price": target_price,
+            "observed_bid": bid,
+            "breach_age_s": breach_age_s,
+            "exit_reason": reason,
+        }
         trade = {
             **position, "exit_time": now.isoformat(), "exit_price": bid,
             "exit_last_trade_time": trade_time.isoformat(), "exit_reason": reason,
-            "exit_quote": quote_details,
+            "exit_quote": quote_details, "exit_evaluation": exit_evaluation,
             "gross_pnl": pnl, "net_pnl": None,
         }
         logger.info(
@@ -1895,6 +2252,10 @@ class PaperLive:
                 "is_expiry_day": position.get("is_expiry_day", "NOT_OBSERVED"),
                 "expiry_weekday": position.get("expiry_weekday", "NOT_OBSERVED"),
                 "exit_reason": reason,
+                "sl_price": sl_price,
+                "target_price": target_price,
+                "observed_bid": bid,
+                "breach_age_s": breach_age_s,
                 "gross_pnl": pnl,
             }, separators=(",", ":"), allow_nan=False),
         )
@@ -1934,7 +2295,17 @@ class PaperLive:
                 frame.iloc[-2].to_dict()
                 if PAPER_LIVE_PREVIOUS_BAR_BREAKOUT and len(frame) > 1 else None
             )
-            self.maybe_enter(indicators, now, previous, atr, previous_candle)
+            regime_metrics = structure_regime_metrics(
+                frame,
+                indicators,
+                lookback=REGIME_LOOKBACK_BARS,
+                percentile=REGIME_LOW_VOL_PERCENTILE,
+                extension_atr_multiplier=REGIME_EXTENSION_ATR_MULTIPLIER,
+            )
+            self.maybe_enter(
+                indicators, now, previous, atr, previous_candle,
+                regime_metrics=regime_metrics,
+            )
         self.last_candle = latest
         self.report["last_completed_candle"] = latest.isoformat()
         self.persist()
@@ -2117,6 +2488,8 @@ def main():
         next_candle_check = 0.0
         failed = False
         try:
+            bot.start_vix_observer()
+            bot.start_pcr_observer()
             if bot.position:
                 print(f"STARTUP_WARMUP_SKIPPED index={INDEX_SYMBOL} reason=OPEN_POSITION", flush=True)
             else:
@@ -2155,6 +2528,8 @@ def main():
                     bot.maybe_exit("SESSION_END")
                 except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
                     print(f"Open simulated position could not be priced: {type(error).__name__}", flush=True)
+            bot.stop_vix_observer()
+            bot.stop_pcr_observer()
             bot.report["status"] = (
                 "OPEN_POSITION_UNPRICED" if bot.position else "ERROR" if failed else "FINISHED"
             )
