@@ -301,14 +301,15 @@ inside gross losses; overlapping subsets must not be added as independent costs.
 Missing tick-level latency, depth-update times and matched rejection/request
 traces remain `NOT_OBSERVED` / `UNVERIFIED`. No causal or profit guarantee is made.
 
-All three projects support these optional controls; none is enabled by this audit:
+All three projects support these optional controls. `PAPER_LIVE_EXIT_PRIORITY`
+defaults on as a protective-loop safety setting; optional filters remain off:
 
 | Control | Default | Scope |
 | --- | --- | --- |
 | `PAPER_LIVE_LOSS_COOLDOWN_SECONDS` | `0` | Disabled at zero; otherwise pause new entries after any gross loss, log `LOSS_COOLDOWN_ACTIVE` with remaining seconds, and preserve protective exits. Persisted history survives resume. |
 | `PAPER_LIVE_WEEKLY_ENTRY_CUTOFF_IST` | `11:00` | For NIFTY/SENSEX only, blocks new positions and scale-ins after the cutoff through 11:30 IST in the morning window, including monthly expiries; protective exits and the afternoon window remain active. BANKNIFTY and FINNIFTY are excluded. |
 | `PAPER_LIVE_MAX_SPREAD_POINTS` | `0` | Absolute entry spread cap; both enabled point and bps caps must pass. Never blocks protective sells. |
-| `PAPER_LIVE_EXIT_PRIORITY` | `false` | Skip chart REST requests and scale-ins while holding; prioritize protective exits without bypassing global pacing or quote validation. Evaluation order does not guarantee zero slippage; tick slippage is `NOT_OBSERVED` unless logged. |
+| `PAPER_LIVE_EXIT_PRIORITY` | `true` | Skip chart REST requests and scale-ins while holding; prioritize protective exits without bypassing global pacing or quote validation. Set false only as an explicit opt-out. Evaluation order does not guarantee zero slippage; tick slippage is `NOT_OBSERVED` unless logged. |
 | `PAPER_LIVE_ITM_STEPS` | `0` | Existing ATM baseline; positive steps select lower CE/higher PE available strikes. At chain boundaries steps clamp, but the result must be ITM. |
 | `PAPER_LIVE_EXPIRY_ITM_STEPS` | `0` | Optional expiry-day ITM steps; `0` keeps the normal `PAPER_LIVE_ITM_STEPS`. |
 | `PAPER_LIVE_SKIP_EXPIRY_DAY` | `false` | When enabled, blocks new entries for the active expiry day; protective exits continue. |
@@ -332,8 +333,13 @@ flattening do not consult the regime guard.
 PAPER LIVE DATA observes near-ATM open-interest PCR in a background thread every
 60 seconds, using the shared paced Dhan REST client. NIFTY and BANKNIFTY use ATM
 plus/minus 5 strikes; SENSEX uses ATM plus/minus 6. `PCR_FILTER_ENABLED=false` keeps entry behavior
-unchanged and logs `ALLOW` or `WOULD_BLOCK:<reason>` with the observed PCR, its
-15-minute delta, age, status, and strike window. The 15-minute delta remains
+unchanged and records `pcr_decision=ALLOW_SHADOW` plus the observer verdict in
+`pcr_shadow_decision`, with observed PCR,
+15-minute delta, age, status, and strike window. Decisions are recorded as
+`ALLOW_SHADOW` plus `pcr_shadow_decision` (`WOULD_BLOCK_BEARISH_CE`,
+`WOULD_BLOCK_OVERBOUGHT_CE`, `WOULD_BLOCK_BULLISH_PE`,
+`WOULD_BLOCK_OVERSOLD_PE`, `NEUTRAL_PRICE_ACTION`, or `UNAVAILABLE_<STATUS>`).
+The 15-minute delta remains
 unavailable until enough observations exist. Data older than 180 seconds is
 `STALE`; missing, rate-limited, or invalid data never gets a fallback value.
 
@@ -341,9 +347,11 @@ The optional directional gate can be enabled for PAPER entries with
 `PCR_FILTER_ENABLED=true`. It uses near-ATM OI PCR and its 15-minute delta:
 CE entries are flagged below 0.85 or above 1.50 when delta is below -0.05; PE
 entries are flagged above 1.15 or below 0.65 when delta is above +0.05. The
-0.90 through 1.05 neutral range does not block. Missing, stale, rate-limited, or warming
-data does not block. PCR only gates new entries; protective exits and session
-flattening do not consult it.
+0.90 through 1.05 neutral range allows. `PCR_FAIL_CLOSED_ON_UNAVAILABLE=true`
+blocks optional PCR-gated entries when data is stale, rate-limited, disabled, or
+in error; setting it false records `NO_BLOCK_STALE`. PCR only gates new entries;
+protective exits and session flattening do not consult it. A missing signal is
+recorded as `NO_SIGNAL`.
 
 Paper entries and exits record the broker-listed contract's DTE, expiry-day flag,
 weekday, and observed entry indicators. Missing historical expiry context is
@@ -411,8 +419,9 @@ positions continue exit evaluation through the 15:00 IST safety cutoff. The
 executable bid remains above entry; unavailable or rejected quotes can delay
 an exit.
 
-For Session 1, use these common PAPER values and change **only**
-`PAPER_LIVE_EXIT_PRIORITY` from a recorded `false` baseline to `true`:
+For Session 1, use these common PAPER values and verify
+`PAPER_LIVE_EXIT_PRIORITY=true` (the default). Do not change any other setting
+unless it is explicitly part of the controlled experiment:
 
 ```text
 TRADING_MODE=PAPER

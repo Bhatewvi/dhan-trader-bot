@@ -249,8 +249,11 @@ class PcrObserver:
         }
 
 
-def evaluate_pcr(snapshot, side, *, enabled=False, stale_after_seconds=180.0):
-    """Return log-only or enforced directional PCR decision for a new entry."""
+def evaluate_pcr(
+    snapshot, side, *, enabled=False, strict_unavailable=True,
+    stale_after_seconds=180.0,
+):
+    """Return explicit near-ATM OI PCR gate and observer-shadow decisions."""
     observed = dict(snapshot) if isinstance(snapshot, Mapping) else {}
     pcr = _finite_nonnegative(observed.get("pcr_oi"))
     delta = observed.get("pcr_delta_15m")
@@ -265,6 +268,8 @@ def evaluate_pcr(snapshot, side, *, enabled=False, stale_after_seconds=180.0):
 
     age = _finite_nonnegative(observed.get("pcr_age_s"))
     status = observed.get("pcr_status", "ERROR")
+    if status not in {"FRESH", "STALE", "DISABLED", "RATE_LIMITED", "ERROR"}:
+        status = "ERROR"
     result = {
         "pcr_oi": pcr,
         "pcr_delta_15m": delta,
@@ -275,35 +280,46 @@ def evaluate_pcr(snapshot, side, *, enabled=False, stale_after_seconds=180.0):
         "pcr_window_strikes": observed.get("pcr_window_strikes"),
         "pcr_filter_enabled": bool(enabled),
         "pcr_neutral_range": [_PCR_NEUTRAL_LOW, _PCR_NEUTRAL_HIGH],
-        "pcr_decision": "NOT_EVALUATED",
+        "pcr_decision": "NO_SIGNAL",
+        "pcr_shadow_decision": "NO_SIGNAL",
     }
-    if side not in ("ce", "pe"):
+    normalized_side = side.upper() if isinstance(side, str) else None
+    if normalized_side not in ("CE", "PE"):
         return result
-    fresh = status == "FRESH" and age is not None and age <= stale_after_seconds
-    if not fresh or pcr is None:
-        result["pcr_decision"] = "ALLOW_DATA_UNAVAILABLE"
-        return result
-    if delta is None:
-        result["pcr_decision"] = "ALLOW_WARMING"
-        return result
-    if _PCR_NEUTRAL_LOW <= pcr <= _PCR_NEUTRAL_HIGH:
-        result["pcr_decision"] = "ALLOW_NEUTRAL"
-        return result
+    if status == "FRESH" and (age is None or age > stale_after_seconds):
+        status = "STALE"
+        result["pcr_status"] = status
 
-    reason = None
-    if side == "ce":
-        if delta < -_PCR_DELTA_THRESHOLD and pcr < _PCR_CE_LOW:
-            reason = "PCR_CE_LOW_WITH_FALLING_DELTA"
-        elif delta < -_PCR_DELTA_THRESHOLD and pcr > _PCR_CE_HIGH:
-            reason = "PCR_CE_HIGH_WITH_FALLING_DELTA"
-    elif side == "pe":
-        if delta > _PCR_DELTA_THRESHOLD and pcr > _PCR_PE_HIGH:
-            reason = "PCR_PE_HIGH_WITH_RISING_DELTA"
-        elif delta > _PCR_DELTA_THRESHOLD and pcr < _PCR_PE_LOW:
-            reason = "PCR_PE_LOW_WITH_RISING_DELTA"
-
-    result["pcr_decision"] = (
-        f"{'BLOCK' if enabled else 'WOULD_BLOCK'}:{reason}"
-        if reason else "ALLOW"
-    )
+    shadow = None
+    if status != "FRESH" or pcr is None or delta is None:
+        shadow = f"UNAVAILABLE_{status if status != 'FRESH' else 'ERROR'}"
+        result["pcr_decision"] = (
+            "BLOCK_PCR_UNAVAILABLE"
+            if enabled and strict_unavailable else
+            "NO_BLOCK_STALE" if enabled else "ALLOW_SHADOW"
+        )
+    elif _PCR_NEUTRAL_LOW <= pcr <= _PCR_NEUTRAL_HIGH:
+        shadow = "NEUTRAL_PRICE_ACTION"
+        result["pcr_decision"] = "ALLOW_NEUTRAL" if enabled else "ALLOW_SHADOW"
+    else:
+        if normalized_side == "CE":
+            if pcr < _PCR_CE_LOW and delta < -_PCR_DELTA_THRESHOLD:
+                shadow = "WOULD_BLOCK_BEARISH_CE"
+                enforced = "BLOCK_PCR_BEARISH"
+            elif pcr > _PCR_CE_HIGH and delta < -_PCR_DELTA_THRESHOLD:
+                shadow = "WOULD_BLOCK_OVERBOUGHT_CE"
+                enforced = "BLOCK_PCR_OVERBOUGHT"
+        else:
+            if pcr > _PCR_PE_HIGH and delta > _PCR_DELTA_THRESHOLD:
+                shadow = "WOULD_BLOCK_BULLISH_PE"
+                enforced = "BLOCK_PCR_BULLISH"
+            elif pcr < _PCR_PE_LOW and delta > _PCR_DELTA_THRESHOLD:
+                shadow = "WOULD_BLOCK_OVERSOLD_PE"
+                enforced = "BLOCK_PCR_OVERSOLD"
+        if shadow is None:
+            shadow = "NEUTRAL_PRICE_ACTION"
+            result["pcr_decision"] = "ALLOW" if enabled else "ALLOW_SHADOW"
+        else:
+            result["pcr_decision"] = enforced if enabled else "ALLOW_SHADOW"
+    result["pcr_shadow_decision"] = shadow
     return result

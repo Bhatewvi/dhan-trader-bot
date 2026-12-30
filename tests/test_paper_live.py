@@ -17,6 +17,7 @@ from paper_live import (
     IST, PaperLive, completed_candles, executable_quote, existing_session,
     option_lot_size, select_future, session_lock, session_window,
     blended_tranche_average, pyramid_profit_eligible,
+    evaluate_spread_depth,
 )
 import paper_live
 import config
@@ -27,6 +28,51 @@ from utils import CircuitBreaker, option_expiry_context
 
 
 NOW = datetime(2026, 11, 30, 9, 32, tzinfo=IST)
+
+
+@pytest.mark.parametrize(
+    ("side", "quote", "expected"),
+    [
+        (None, {}, "NO_SIGNAL"),
+        ("CE", {"ask": 100.0}, "REJECT_INVALID_BOOK"),
+        ("PE", {"bid": 0.0, "ask": 1.0}, "REJECT_INVALID_BOOK"),
+        ("CE", {"bid": 100.0, "ask": 99.0}, "REJECT_INVALID_BOOK"),
+        (
+            "CE",
+            {"bid": 100.0, "ask": 100.1, "quote_age_s": 31.0},
+            "REJECT_STALE_QUOTE",
+        ),
+        (
+            "CE",
+            {
+                "bid": 100.0, "ask": 101.0, "spread_points": 1.0,
+                "spread_bps": 99.5, "max_spread_bps": 25.0,
+                "quote_age_s": 0.0,
+            },
+            "REJECT_SPREAD",
+        ),
+        (
+            "CE",
+            {
+                "bid": 100.0, "ask": 100.1, "quote_age_s": 0.0,
+                "depth_qty": 9, "min_depth_qty": 10,
+                "depth_gating_active": True,
+            },
+            "REJECT_DEPTH",
+        ),
+        (
+            "PE",
+            {
+                "bid": 100.0, "ask": 100.1, "quote_age_s": 30.0,
+                "max_quote_age_s": 30.0, "depth_qty": 10,
+                "min_depth_qty": 10, "depth_gating_active": True,
+            },
+            "ALLOW",
+        ),
+    ],
+)
+def test_spread_depth_state_machine(side, quote, expected):
+    assert evaluate_spread_depth(side, **quote) == expected
 
 
 @pytest.mark.parametrize(
@@ -544,7 +590,7 @@ def test_entry_rejection_logs_structured_context_without_changing_guards(
     assert bot.position is None
     assert bot.report["live_orders_enabled"] is False
     assert bot.report_path.read_bytes() != original_report
-    assert bot.report["market_regime"]["spread_depth_decision"] == "BLOCK:SPREAD_LIMIT"
+    assert bot.report["market_regime"]["spread_depth_decision"] == "REJECT_SPREAD"
     assert bot.report["market_regime"]["quote_rejection"]["spread_bps"] > 25
     bot.client.place_order.assert_not_called()
 
@@ -1513,6 +1559,24 @@ def test_protective_exits_during_promising_extension(tmp_path, monkeypatch, wind
     bot.maybe_exit()
     assert bot.report["closed_trades"][0]["exit_reason"] == reason
     bot.client.place_order.assert_not_called()
+
+
+def test_long_stall_is_closed_on_next_valid_quote(tmp_path, monkeypatch, window_clock):
+    monkeypatch.setattr(paper_live, "MAX_POSITION_HOLD_MINUTES", 20)
+    monkeypatch.setattr(paper_live, "PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS", 2400)
+    window_clock[0] = at_ist(9, 32)
+    bot = make_entry_bot(tmp_path)
+    bot.maybe_enter(LONG_SIGNAL, window_clock[0])
+    entry_price = bot.position["entry_price"]
+
+    window_clock[0] = at_ist(13, 32)
+    set_exit_bid(bot, 5, window_clock[0])
+    bot.maybe_exit()
+
+    trade = bot.report["closed_trades"][0]
+    assert trade["exit_reason"] == "MAX_HOLD"
+    assert trade["exit_price"] == entry_price + 5
+    assert bot.position is None
 
 
 @pytest.mark.parametrize("value", ["-1", "abc", "1800.5", "1799", "2401"])
