@@ -62,7 +62,6 @@ from config import (
     PAPER_LIVE_TP1_BOOK_PERCENT,
     PAPER_LIVE_BREAKEVEN_BUFFER_POINTS,
     PAPER_LIVE_RUNNER_TRAIL_POINTS,
-    PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET,
     PAPER_LIVE_SKIP_EXPIRY_DAY,
     PAPER_LIVE_EXPIRY_DAY_MAX_SPREAD_BPS,
     PAPER_LIVE_MAX_TRADES_PER_DAY,
@@ -88,6 +87,7 @@ from config import (
     PAPER_LIVE_PYRAMID_TRAIL_IN_PROFIT,
     PAPER_LIVE_PYRAMID_CUTOFF_TIME_IST,
     PCR_FILTER_ENABLED,
+    PCR_FAIL_CLOSED_ON_UNAVAILABLE,
     PCR_OBSERVER_ENABLED,
     PCR_POLL_INTERVAL_SECONDS,
     PCR_STALE_AFTER_SECONDS,
@@ -548,6 +548,77 @@ class QuoteRejection(ValueError):
         self.context = context
 
 
+def evaluate_spread_depth(
+    side, *, bid=None, ask=None, spread_points=None, spread_bps=None,
+    max_spread_bps=0.0, max_spread_points=0.0, depth_qty=None,
+    min_depth_qty=0, quote_age_s=None, max_quote_age_s=MAX_QUOTE_AGE_SECONDS,
+    depth_gating_active=False,
+):
+    if side is None:
+        return "NO_SIGNAL"
+
+    def valid_number(value):
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+
+    if (
+        not valid_number(bid) or bid <= 0
+        or not valid_number(ask) or ask <= 0 or ask < bid
+    ):
+        return "REJECT_INVALID_BOOK"
+    if (
+        spread_points is not None
+        and (not valid_number(spread_points) or spread_points < 0)
+    ) or (
+        spread_bps is not None
+        and (not valid_number(spread_bps) or spread_bps < 0)
+    ):
+        return "REJECT_INVALID_BOOK"
+    if (
+        not valid_number(quote_age_s) or quote_age_s < 0
+        or not valid_number(max_quote_age_s) or quote_age_s > max_quote_age_s
+    ):
+        return "REJECT_STALE_QUOTE"
+    points = spread_points if valid_number(spread_points) else ask - bid
+    bps = (
+        spread_bps if valid_number(spread_bps)
+        else (ask - bid) / ((ask + bid) / 2) * 10000
+    )
+    if (
+        (valid_number(max_spread_bps) and max_spread_bps > 0 and bps > max_spread_bps)
+        or (
+            valid_number(max_spread_points)
+            and max_spread_points > 0
+            and points > max_spread_points
+        )
+    ):
+        return "REJECT_SPREAD"
+    if depth_gating_active and (
+        not valid_number(depth_qty)
+        or not valid_number(min_depth_qty)
+        or min_depth_qty < 0
+        or depth_qty < min_depth_qty
+    ):
+        return "REJECT_DEPTH"
+    return "ALLOW"
+
+
+def spread_depth_decision_for_quote_error(error):
+    reason = getattr(error, "reason", "")
+    if reason.startswith("LTT_"):
+        return "REJECT_STALE_QUOTE"
+    if reason.startswith("SPREAD_"):
+        return "REJECT_SPREAD"
+    if reason == "DEPTH_LIMIT" or "Insufficient displayed" in str(error):
+        return "REJECT_DEPTH"
+    if reason or "Invalid option market" in str(error) or "Invalid option quote" in str(error):
+        return "REJECT_INVALID_BOOK"
+    return None
+
+
 def quote_rejection_context(item, security_id, side, now, trade_time=None, max_spread_bps=None,
                            future_tolerance_seconds=0.0):
     def displayed_price(book_side):
@@ -598,6 +669,7 @@ def quote_rejection_context(item, security_id, side, now, trade_time=None, max_s
         "spread_bps": spread_bps,
         "max_spread_bps": PAPER_LIVE_MAX_SPREAD_BPS if max_spread_bps is None else max_spread_bps,
         "max_spread_points": PAPER_LIVE_MAX_SPREAD_POINTS,
+        "quote_age_s": age,
     }
 
 
@@ -675,23 +747,46 @@ def executable_quote(payload, security_id, quantity, now, side=None, details=Non
     if best_bid is None or best_ask is None or best_bid > best_ask:
         raise ValueError("Invalid or crossed option market")
     spread_bps = (best_ask - best_bid) / ((best_ask + best_bid) / 2) * 10000
-    if side == "buy" and max_spread_bps and spread_bps > max_spread_bps:
+    decision = evaluate_spread_depth(
+        "ENTRY" if side == "buy" else None,
+        bid=best_bid,
+        ask=best_ask,
+        spread_points=best_ask - best_bid,
+        spread_bps=spread_bps,
+        max_spread_bps=max_spread_bps,
+        max_spread_points=PAPER_LIVE_MAX_SPREAD_POINTS,
+        depth_qty=quantity,
+        min_depth_qty=quantity,
+        quote_age_s=age,
+        max_quote_age_s=MAX_QUOTE_AGE_SECONDS,
+        depth_gating_active=side == "buy",
+    )
+    if decision == "REJECT_SPREAD" and side == "buy" and max_spread_bps and spread_bps > max_spread_bps:
         raise QuoteRejection(
             "SPREAD_LIMIT",
             f"Option entry spread exceeds configured limit ({spread_bps:.1f} bps)",
-            quote_rejection_context(item, security_id, side, now, trade_time, max_spread_bps),
+            {
+                **quote_rejection_context(item, security_id, side, now, trade_time, max_spread_bps),
+                "spread_depth_decision": decision,
+            },
         )
-    if (side == "buy" and PAPER_LIVE_MAX_SPREAD_POINTS
-            and Decimal(str(best_ask)) - Decimal(str(best_bid)) > Decimal(str(PAPER_LIVE_MAX_SPREAD_POINTS))):
+    if decision == "REJECT_SPREAD" and side == "buy" and PAPER_LIVE_MAX_SPREAD_POINTS:
         raise QuoteRejection(
             "SPREAD_POINTS_LIMIT", "Option entry spread exceeds configured point limit",
-            quote_rejection_context(item, security_id, side, now, trade_time, max_spread_bps),
+            {
+                **quote_rejection_context(item, security_id, side, now, trade_time, max_spread_bps),
+                "spread_depth_decision": decision,
+            },
         )
     if details is not None:
         details.update({
             "observed_at": now.isoformat(), "best_bid": best_bid,
             "best_ask": best_ask, "spread_points": best_ask - best_bid,
             "spread_bps": spread_bps,
+            "quote_age_s": age,
+            "depth_qty": quantity if side == "buy" else None,
+            "min_depth_qty": quantity if side == "buy" else None,
+            "spread_depth_decision": decision,
             "depth_update_time": "NOT_OBSERVED",
         })
     return bid, ask, trade_time
@@ -1031,9 +1126,12 @@ class PaperLive:
         telemetry["side"] = side.upper() if isinstance(side, str) else None
         telemetry.update(evaluate_pcr(
             self._pcr_observer.snapshot(), side, enabled=PCR_FILTER_ENABLED,
+            strict_unavailable=PCR_FAIL_CLOSED_ON_UNAVAILABLE,
             stale_after_seconds=PCR_STALE_AFTER_SECONDS,
         ))
-        telemetry.setdefault("spread_depth_decision", "NOT_EVALUATED")
+        telemetry["spread_depth_decision"] = (
+            "NO_SIGNAL" if side is None else "AWAITING_ENTRY_QUOTE"
+        )
         self.report["market_regime"] = telemetry
         logger.info(
             "PAPER_REGIME_EVAL %s",
@@ -1042,14 +1140,30 @@ class PaperLive:
         self.persist()
         return telemetry
 
+    def record_spread_depth_decision(
+        self, regime, decision, *, quote_details=None, rejection=None,
+    ):
+        regime["spread_depth_decision"] = decision
+        if quote_details:
+            for key in ("spread_points", "spread_bps", "quote_age_s", "depth_qty"):
+                if key in quote_details:
+                    regime[key] = quote_details[key]
+        if rejection:
+            regime["quote_rejection"] = rejection
+        self.report["market_regime"] = regime
+        logger.info(
+            "PAPER_REGIME_EVAL %s",
+            json.dumps(regime, separators=(",", ":"), allow_nan=False),
+        )
+        self.persist()
+
     def pcr_blocks_new_entry(self, regime, side, now):
         decision = regime.get("pcr_decision", "")
-        if not isinstance(decision, str) or not decision.startswith("BLOCK:"):
+        if not isinstance(decision, str) or not decision.startswith("BLOCK_PCR_"):
             return False
-        reason = decision.split(":", 1)[1]
         self.entry_skip_notice(
-            ("pcr_filter", reason, now.date()),
-            f"PAPER_ENTRY_SKIPPED reason={reason} side={side.upper()}",
+            ("pcr_filter", decision, now.date()),
+            f"PAPER_ENTRY_SKIPPED reason={decision} side={side.upper()}",
         )
         return True
 
@@ -1537,13 +1651,21 @@ class PaperLive:
             )
         except QuoteRejection as error:
             self._entry_in_progress = False
-            regime["spread_depth_decision"] = "BLOCK:" + error.reason
-            regime["quote_rejection"] = error.context
-            self.report["market_regime"] = regime
-            self.persist()
+            decision = (
+                spread_depth_decision_for_quote_error(error)
+                or "REJECT_INVALID_BOOK"
+            )
+            self.record_spread_depth_decision(
+                regime, decision, rejection=error.context,
+            )
             raise
-        except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException):
+        except (RuntimeError, ValueError, KeyError, TypeError, requests.RequestException) as error:
             self._entry_in_progress = False
+            decision = spread_depth_decision_for_quote_error(error)
+            if decision:
+                self.record_spread_depth_decision(
+                    regime, decision, rejection={"reason": str(error)},
+                )
             raise
         entry_now = datetime.now(IST)
         if ((self.entry_deadline is not None and entry_now >= self.entry_deadline)
@@ -1554,9 +1676,16 @@ class PaperLive:
         if self.weekly_entry_cutoff_blocks_entry(entry_now):
             self._entry_in_progress = False
             return
-        regime["spread_depth_decision"] = "ALLOW"
-        regime["spread_points"] = quote_details.get("spread_points")
-        regime["spread_bps"] = quote_details.get("spread_bps")
+        decision = quote_details.get("spread_depth_decision", "REJECT_INVALID_BOOK")
+        if decision != "ALLOW":
+            self._entry_in_progress = False
+            self.record_spread_depth_decision(
+                regime, decision, quote_details=quote_details,
+            )
+            raise ValueError(f"Entry quote rejected by spread/depth gate: {decision}")
+        self.record_spread_depth_decision(
+            regime, decision, quote_details=quote_details,
+        )
         self.report["market_regime"] = regime
         self.position = {
             "security_id": security_id, "expiry": expiry, "strike": float(strike),
@@ -1631,6 +1760,7 @@ class PaperLive:
                 "vix_filter_enabled": VIX_FILTER_ENABLED,
                 "regime_filter_enabled": REGIME_FILTER_ENABLED,
                 "pcr_filter_enabled": PCR_FILTER_ENABLED,
+                "pcr_fail_closed_on_unavailable": PCR_FAIL_CLOSED_ON_UNAVAILABLE,
             },
             "step_trail": {"peak_bid": None, "stop_price": None},
             "stop_loss": max(contract["tick_size"], ask - STOP_LOSS_POINTS),
@@ -1648,6 +1778,9 @@ class PaperLive:
                 "entry_setup": self.position["entry_setup"],
                 "entry_indicators": self.position["entry_indicators"],
                 "market_regime": self.position["market_regime"],
+                "spread_depth_decision": self.position["market_regime"][
+                    "spread_depth_decision"
+                ],
             }, separators=(",", ":"), allow_nan=False),
         )
         self.persist()
@@ -1872,22 +2005,25 @@ class PaperLive:
         )
         now = datetime.now(IST)
         held = now - datetime.fromisoformat(position["entry_time"])
-        reason = force_reason
+        sl_price = float(position["stop_loss"])
+        target_price = position.get("target")
+        reason = None
         if now >= trading_deadline(now, TRADING_END_TIME):
             reason = (
                 "DAILY_CUTOFF"
                 if now.astimezone(IST).time() >= clock_time(15, 0)
                 else "SESSION_CUTOFF"
             )
-        if not reason and bid <= position["stop_loss"]:
+        elif bid <= sl_price:
             reason = "STOP_LOSS"
+        elif target_price is not None and bid >= float(target_price):
+            reason = "TARGET"
+        if not reason and force_reason:
+            reason = force_reason
         if not reason:
             reason = self.manage_partial_profit(
                 position, bid, now, quote_details, trade_time
             )
-        if (not reason and bid >= position["target"]
-                and not (position.get("tp1_done") and PAPER_LIVE_TP1_RUNNER_IGNORES_TARGET)):
-            reason = "TARGET"
         if not reason and held >= timedelta(minutes=MAX_POSITION_HOLD_MINUTES):
             if not (
                 PAPER_LIVE_PROMISING_HOLD_MAX_SECONDS
@@ -1905,10 +2041,18 @@ class PaperLive:
             return
         position["state"] = "CLOSED"
         pnl = round((bid - position["entry_price"]) * position["quantity"], 2)
+        breach_age_s = 0.0 if reason in {"STOP_LOSS", "TARGET"} else None
+        exit_evaluation = {
+            "sl_price": sl_price,
+            "target_price": target_price,
+            "observed_bid": bid,
+            "breach_age_s": breach_age_s,
+            "exit_reason": reason,
+        }
         trade = {
             **position, "exit_time": now.isoformat(), "exit_price": bid,
             "exit_last_trade_time": trade_time.isoformat(), "exit_reason": reason,
-            "exit_quote": quote_details,
+            "exit_quote": quote_details, "exit_evaluation": exit_evaluation,
             "gross_pnl": pnl, "net_pnl": None,
         }
         logger.info(
@@ -1921,6 +2065,10 @@ class PaperLive:
                 "is_expiry_day": position.get("is_expiry_day", "NOT_OBSERVED"),
                 "expiry_weekday": position.get("expiry_weekday", "NOT_OBSERVED"),
                 "exit_reason": reason,
+                "sl_price": sl_price,
+                "target_price": target_price,
+                "observed_bid": bid,
+                "breach_age_s": breach_age_s,
                 "gross_pnl": pnl,
             }, separators=(",", ":"), allow_nan=False),
         )
